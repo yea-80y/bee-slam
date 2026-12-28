@@ -21,8 +21,9 @@ const whitelistPath = process.env.WHITELIST_PATH ?? '/data/whitelist.json';
 
 const whitelist = new WhitelistManager(whitelistPath, { allowEmptyStart: process.env.WHITELIST_ALLOW_EMPTY === '1' });
 
-// Feed owners that are allowed to create new feeds without manual whitelisting.
-// Any feed manifest from these owners bypasses the whitelist check automatically.
+// A KNOWN feed manifest from these owners (seeded in feed-cache.ts, or registered by
+// the /bzz 404 fallback) is served without a whitelist entry. An unknown one is not:
+// isHashAllowed never asks bee about a hash, so a new feed goes into the seed list.
 const ALLOWED_FEED_OWNERS = new Set([
   'f8af4904c6e4f08ce5f7deab7f01221280b23a80' // WoCo main feed owner
 ]);
@@ -76,7 +77,8 @@ function refreshInBackground(hash: string, info: FeedInfo, opts: CacheOptions = 
     .finally(() => refreshing.delete(key)));
 }
 
-// Cache for hashes we've checked that are NOT feed manifests (to avoid repeated checks)
+// Hashes the /bzz 404 fallback found are NOT feed manifests (to avoid repeated checks).
+// Only hashes already allowed reach that fallback, so this stays within the whitelist's size.
 const NOT_FEED_MANIFEST_CACHE = new Set<string>();
 
 // Pre-warm the seeded feed cache at startup so the first user after restart
@@ -779,44 +781,29 @@ app.post('/bytes', requireUploadSecret, uploadLimiter, async (req: Request, res:
 });
 
 /**
- * Check if a hash should be allowed access (whitelist OR known/detected feed manifest)
+ * Is this hash served: on the whitelist, or a KNOWN feed manifest (seeded in
+ * feed-cache.ts, or registered by the /bzz 404 fallback for a hash that was already
+ * allowed) from an owner in ALLOWED_FEED_OWNERS. No network: an unknown hash is
+ * refused without bee ever being asked about it.
  *
- * Priority order (fast paths first):
- * 1. Whitelist check (instant)
- * 2. Known feed manifest in registry + allowed owner (instant)
- * 3. Auto-detect feed manifest + allowed owner (one-time network request, then cached)
+ * WHY NO DETECTION HERE (WoCo, 2026-12-28). This used to fetch any unknown hash's
+ * bytes from bee to see whether it was one of our feed manifests. For an address bee
+ * does not hold, that is a retrieval from the Swarm network, paid from bee's
+ * chequebook: anyone could make us download other people's files, a new address each
+ * time, before refusing them. In 25 days of logs it admitted nothing of ours - our
+ * feed manifests are seeded or whitelisted. A new feed of ours goes into
+ * SEEDED_FEED_MANIFESTS or onto the whitelist.
  */
-async function isHashAllowed(
-  hash: string,
-  opts: { detectManifests?: boolean } = {},
-): Promise<boolean> {
+function isHashAllowed(hash: string): boolean {
   const normalizedHash = hash.toLowerCase();
 
-  // Fast path 1: Check whitelist
   if (whitelist.isWhitelisted(normalizedHash)) {
     return true;
   }
 
-  // Fast path 2: Check if it's a known feed manifest from an allowed owner
   const knownFeedInfo = feedCache.lookup(normalizedHash);
   if (knownFeedInfo && ALLOWED_FEED_OWNERS.has(knownFeedInfo.owner.toLowerCase())) {
     console.log(`Feed manifest ${hash} allowed via registry + ALLOWED_FEED_OWNERS`);
-    return true;
-  }
-
-  // OPT-OUT for callers that can never be asking about a feed manifest. The
-  // detection below is a full bee lookup, and on the SOC version-probe path it
-  // runs against a stream of never-seen addresses — so the caller pays seconds
-  // to be told "no" about something it never asked. See the /chunks call site.
-  if (opts.detectManifests === false) {
-    return false;
-  }
-
-  // Slow path: Try to detect if this is a feed manifest from an allowed owner
-  // This only happens once per unknown hash - result is cached in registry or NOT_FEED_MANIFEST_CACHE
-  const detectedFeedInfo = await detectFeedManifest(normalizedHash);
-  if (detectedFeedInfo && ALLOWED_FEED_OWNERS.has(detectedFeedInfo.owner.toLowerCase())) {
-    console.log(`Feed manifest ${hash} auto-detected and allowed - owner ${detectedFeedInfo.owner} is in ALLOWED_FEED_OWNERS`);
     return true;
   }
 
@@ -830,7 +817,7 @@ async function isHashAllowed(
 app.get('/bytes/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   const hash = req.params.hash;
 
-  if (!(await isHashAllowed(hash))) {
+  if (!isHashAllowed(hash)) {
     console.warn(`Blocked access to non-whitelisted hash: ${hash}`);
     res.status(403).json({
       error: 'Access denied',
@@ -904,15 +891,11 @@ app.post('/bytes-bundle', bundleLimiter, async (req: Request, res: Response) => 
 app.get('/chunks/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   const hash = req.params.hash;
 
-  if (!(await isHashAllowed(hash, { detectManifests: false }))) {
-    // detectManifests:false — a /chunks request is a raw chunk read, and the
-    // WoCo client uses it only for SOCs, whose address is keccak(identifier||owner)
-    // and can never be a feed manifest. Running the manifest probe here cost a
-    // full bee lookup per never-seen address: measured 2026-08-20 at ~2.76s for a
-    // novel hash and ~0.15s once NOT_FEED_MANIFEST_CACHE had it. The SOC version
-    // scan asks about novel addresses constantly, so that slow path was on the
-    // hot path of every read. Known manifests still resolve here via the registry
-    // fast path above, which is a dictionary lookup with no network.
+  if (!isHashAllowed(hash)) {
+    // No network before this refusal (see isHashAllowed). This route skipped the old
+    // manifest probe before any other did: the SOC version scan asks about novel
+    // addresses constantly, and the probe cost ~2.76s per never-seen hash (measured
+    // 2026-08-20).
     console.warn(`Blocked access to non-whitelisted chunk: ${hash}`);
     // SELF-IDENTIFYING DENIAL. A bare 403 is ambiguous — Cloudflare, a WAF, or
     // any intermediary can produce one — so a client must never read "403" as
@@ -1301,7 +1284,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   console.log("DEBUG: hash =", hash);
   console.log("DEBUG: subpath =", subpath);
 
-  if (!(await isHashAllowed(hash))) {
+  if (!isHashAllowed(hash)) {
     console.warn(`Blocked access to non-whitelisted hash: ${hash}`);
     res.status(403).json({
       error: 'Access denied',

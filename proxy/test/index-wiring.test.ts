@@ -208,3 +208,40 @@ test('the bundle route: its own limiter, never cached, gated on the whitelist al
 test('a browser caches the CORS preflight instead of asking before every bundle', () => {
   assert.match(source, /res\.setHeader\('Access-Control-Max-Age', '600'\);\s*if \(_req\.method === 'OPTIONS'\)/);
 });
+
+// WoCo 2026-12-28: the allow check used to fetch any unknown hash from bee to see
+// whether it was one of our feed manifests. For an address bee did not hold, that
+// was a paid retrieval from the Swarm network before the refusal - a drain on bee's
+// chequebook, one new address at a time.
+test('the allow check never asks bee: an unknown hash is refused with no network', () => {
+  const start = source.indexOf('function isHashAllowed(');
+  assert.ok(start >= 0, 'isHashAllowed not found');
+  assert.doesNotMatch(source, /async\s+function isHashAllowed\(/, 'synchronous: nothing to wait for');
+  const body = source.slice(start, source.indexOf('\n}\n', start));
+  assert.doesNotMatch(body, /await|fetch|detectFeedManifest|beeApiUrl/);
+  assert.match(body, /if \(whitelist\.isWhitelisted\(normalizedHash\)\) \{\s*return true;/);
+  assert.match(body, /feedCache\.lookup\(normalizedHash\)/);
+  assert.match(body, /knownFeedInfo && ALLOWED_FEED_OWNERS\.has\(knownFeedInfo\.owner\.toLowerCase\(\)\)/);
+  assert.match(body, /\n {2}return false;$/, 'anything else is refused');
+});
+
+test('feed-manifest detection runs only on the /bzz 404 fallback, after the refusal', () => {
+  // The definition plus exactly one call.
+  assert.equal([...source.matchAll(/detectFeedManifest\(/g)].length, 2);
+  const bzz = routeBody('use', '/bzz/:hash');
+  const gate = bzz.indexOf('if (!isHashAllowed(hash)) {');
+  assert.ok(gate >= 0, '/bzz has no gate');
+  const detect = bzz.indexOf('detectFeedManifest(');
+  assert.ok(detect > gate, 'detection only for a hash that is already allowed');
+  assert.ok(bzz.indexOf('if (response.status === 404) {') < detect, 'and only after bee answered 404');
+});
+
+test('every route that reads bee for a client hash refuses before its first bee read', () => {
+  for (const [method, path] of [['get', '/bytes/:hash'], ['get', '/chunks/:hash'], ['use', '/bzz/:hash']] as const) {
+    const body = routeBody(method, path);
+    const gate = body.indexOf('if (!isHashAllowed(hash)) {');
+    assert.ok(gate >= 0, `${path}: no gate`);
+    const firstRead = body.search(/fetchWithTimeout\(|fetch\(/);
+    assert.ok(firstRead > gate, `${path}: bee is read before the gate`);
+  }
+});
