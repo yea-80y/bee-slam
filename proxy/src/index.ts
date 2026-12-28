@@ -25,6 +25,7 @@ const whitelist = new WhitelistManager(whitelistPath, { allowEmptyStart: process
 // A KNOWN feed manifest from these owners (seeded in feed-cache.ts, or registered by
 // the /bzz 404 fallback) is served without a whitelist entry. An unknown one is not:
 // isHashAllowed never asks bee about a hash, so a new feed goes into the seed list.
+// GET /feeds serves only these owners' feeds too.
 const ALLOWED_FEED_OWNERS = new Set([
   'f8af4904c6e4f08ce5f7deab7f01221280b23a80' // WoCo main feed owner
 ]);
@@ -951,6 +952,19 @@ app.get('/feeds/:owner/:topic', async (req: Request, res: Response) => {
     res.status(400).json({
       error: 'Bad request',
       message: 'A feed is a 40-hex owner and a 64-hex topic'
+    });
+    return;
+  }
+
+  // Bee answers a feed read with the WHOLE file the latest entry points to, fetched
+  // from the network on bee's chequebook when it is not here, and anyone can write a
+  // feed entry pointing at any content. So this route was a way past the whitelist:
+  // only our own feeds are served (every feed read here was one, 2026-12-28).
+  if (!ALLOWED_FEED_OWNERS.has(String(owner).toLowerCase())) {
+    console.warn(`Blocked feed read for owner ${owner}`);
+    res.status(403).json({
+      error: 'Access denied',
+      message: 'This gateway serves only its own feeds'
     });
     return;
   }

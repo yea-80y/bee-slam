@@ -256,6 +256,18 @@ test('a feed read is a well-formed feed address before it is pasted into a bee U
   assert.ok(body.indexOf('${beeApiUrl}/feeds/${owner}/${topic}') > check, 'checked before the URL is built');
 });
 
+test('a feed read is one of our own feeds before bee is asked', () => {
+  // Bee answers a feed read with the whole file the entry points to: a stranger's feed
+  // would have bee fetch anything on our chequebook.
+  const body = routeBody('get', '/feeds/:owner/:topic');
+  const owners = body.indexOf('if (!ALLOWED_FEED_OWNERS.has(String(owner).toLowerCase())) {');
+  assert.ok(owners >= 0, 'no owner check');
+  assert.ok(body.slice(owners, owners + 300).includes('res.status(403)'), 'refused');
+  assert.ok(owners > body.indexOf('if (!isFeedAddress(owner, topic)) {'), 'after the shape check');
+  assert.ok(body.indexOf('${beeApiUrl}/feeds/${owner}/${topic}') > owners, 'before the URL is built');
+  assert.ok(body.search(/fetchWithTimeout\(|fetch\(/) > owners, 'before the first bee read');
+});
+
 test('every route that reads bee for a client hash refuses before its first bee read', () => {
   for (const [method, path] of [['get', '/bytes/:hash'], ['get', '/chunks/:hash'], ['use', '/bzz/:hash']] as const) {
     const body = routeBody(method, path);
