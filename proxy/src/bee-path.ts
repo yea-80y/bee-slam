@@ -33,8 +33,8 @@ function climbsOut(segments: string[]): boolean {
  * 2. bee - it decodes the path once and resolves dot segments in THAT, answering a
  *    301 to the result, which fetch() follows: `..%2f<other>/` came back as
  *    `/bzz/<other>/` (measured on our bee 2.8.3). Checked on the path exactly as
- *    fetch sends it, decoded once; any climb above the reference is refused, even
- *    one that would come back down.
+ *    fetch sends it, decoded once, split as bee splits it; any climb above the
+ *    reference is refused, even one that would come back down.
  * A subpath can only climb by its own segments, so the answer is the same whatever
  * the reference.
  */
@@ -49,7 +49,11 @@ export function subpathStaysInside(subpath: string): boolean {
   } catch {
     return false;
   }
-  return !climbsOut(asBeeReadsIt.split(/[\\/]/));
+  // Bee splits on `/` only (`..%5c` stays inside on 2.8.3). Counting `\` as a split
+  // too would read `a\b/../../x` as two levels down where bee sees one: an escape.
+  // No real file name needs one, so a backslash is refused outright.
+  if (asBeeReadsIt.includes('\\')) return false;
+  return !climbsOut(asBeeReadsIt.split('/'));
 }
 
 const FEED_OWNER = /^[0-9a-fA-F]{40}$/;

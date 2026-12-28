@@ -69,7 +69,12 @@ test('as bee reads it: decoded once, and its redirect is followed - a climb ther
     'a%2f%2f..%2f..%2fwallet',
     '%2e%2f..%2f..%2fwallet',
     '%2e%2f..%2fwallet',
+    // A decoded backslash is refused outright. Bee does not split on it, so counting it
+    // as a level would let these climb (both came back 301 /bzz/<other>/ and 301 /wallet).
     `..%5c${OTHER}`,
+    `a%5cb/..%2f..%2f${OTHER}/`,
+    'a%5cb%5cc%5cd/..%2f..%2f..%2f..%2fwallet',
+    'name%5cwith%5cbackslash.png',
     // `#` is an ordinary character to bee once decoded, so it hides nothing.
     'a%23/..%2f..%2fx',
     'a%3f/..%2f..%2fx',
