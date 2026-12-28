@@ -8,6 +8,7 @@ import { FeedCache, SEEDED_FEED_MANIFESTS, isManifestHash, refreshFeedManifest, 
 import { readFeedUpdate, walkFeedForward, type FeedPoint } from './feed-walk.js';
 import { secretMatches } from './upload-secret.js';
 import { requestOrigin } from './request-origin.js';
+import { isFeedAddress, subpathStaysInside } from './bee-path.js';
 import { noStoreOnErrors } from './no-store-errors.js';
 import { copyBeeHeaders, EXPOSED_HEADERS } from './bee-headers.js';
 import { BUNDLE_MAX_ROOTS, beeBlobReader, buildBundle, encodeBundle, parseBundleRequest } from './bundle.js';
@@ -944,6 +945,16 @@ app.get('/chunks/:hash', async (req: Request<{ hash: string }>, res: Response) =
 app.get('/feeds/:owner/:topic', async (req: Request, res: Response) => {
   const { owner, topic } = req.params;
 
+  // Params are pasted into the bee URL, and express decodes %2f inside one: without
+  // this, `/feeds/%2e%2e/bytes%2f<hash>` reached bee as `/bytes/<hash>` (bee-path.ts).
+  if (!isFeedAddress(owner, topic)) {
+    res.status(400).json({
+      error: 'Bad request',
+      message: 'A feed is a 40-hex owner and a 64-hex topic'
+    });
+    return;
+  }
+
   try {
     // Forward query parameters (like ?type=sequence)
     const queryString = req.url.includes('?') ? req.url.substring(req.url.indexOf('?')) : '';
@@ -1289,6 +1300,17 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
     res.status(403).json({
       error: 'Access denied',
       message: 'This hash is not whitelisted'
+    });
+    return;
+  }
+
+  // The gate approved `hash`; a subpath that climbs out of it would have bee serve
+  // whatever it climbs to (bee-path.ts). Before any bee read below.
+  if (!subpathStaysInside(subpath)) {
+    console.warn(`Blocked a path that leaves ${hash}: ${subpath.slice(0, 200)}`);
+    res.status(400).json({
+      error: 'Bad request',
+      message: 'The path leaves the requested content'
     });
     return;
   }

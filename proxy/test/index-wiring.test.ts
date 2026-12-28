@@ -236,6 +236,26 @@ test('feed-manifest detection runs only on the /bzz 404 fallback, after the refu
   assert.ok(bzz.indexOf('if (response.status === 404) {') < detect, 'and only after bee answered 404');
 });
 
+test('a /bzz subpath that leaves the approved hash is refused before any bee read', () => {
+  const bzz = routeBody('use', '/bzz/:hash');
+  const gate = bzz.indexOf('if (!isHashAllowed(hash)) {');
+  const stays = bzz.indexOf('if (!subpathStaysInside(subpath)) {');
+  assert.ok(stays > gate, 'checked after the gate');
+  assert.ok(bzz.slice(stays, stays + 400).includes('res.status(400)'), 'refused');
+  assert.ok(bzz.search(/fetchWithTimeout\(|fetch\(/) > stays, 'before the first bee read');
+  // The subpath is computed once, before both checks, and never reassigned.
+  assert.equal([...bzz.matchAll(/\bconst subpath = /g)].length, 1);
+  assert.doesNotMatch(bzz, /^\s*subpath\s*\+?=(?!=)/m, 'never reassigned');
+});
+
+test('a feed read is a well-formed feed address before it is pasted into a bee URL', () => {
+  const body = routeBody('get', '/feeds/:owner/:topic');
+  const check = body.indexOf('if (!isFeedAddress(owner, topic)) {');
+  assert.ok(check >= 0, 'no feed address check');
+  assert.ok(body.slice(check, check + 300).includes('res.status(400)'), 'refused');
+  assert.ok(body.indexOf('${beeApiUrl}/feeds/${owner}/${topic}') > check, 'checked before the URL is built');
+});
+
 test('every route that reads bee for a client hash refuses before its first bee read', () => {
   for (const [method, path] of [['get', '/bytes/:hash'], ['get', '/chunks/:hash'], ['use', '/bzz/:hash']] as const) {
     const body = routeBody(method, path);
