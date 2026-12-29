@@ -57,10 +57,23 @@ function isOwnFeedManifest(hash: string): boolean {
 
 const pageGate = new PageGate({ mode: pageGateMode, list: whitelist, pages: pagesStore, isOwnFeedManifest });
 
-/** Our own feed's content is a page. Written only when it is not one yet: a request never waits on a write it does not need. */
-async function listOwnContent(contentRef: string): Promise<void> {
-  if (whitelist.isWhitelisted(contentRef) && pagesStore.isWhitelisted(contentRef)) return;
-  await listAs('page', whitelist, pagesStore, [contentRef]);
+/**
+ * What one of our own feeds points at, listed. A page's content is a page; the content of a
+ * manifest that is not a page (detected at runtime, never listed as one) is listed for reading
+ * only. Written only when not listed so yet: a request never waits on a write it does not need.
+ */
+async function listOwnContent(manifest: string, contentRef: string): Promise<void> {
+  const kind = pageGate.isPage(manifest) ? 'page' : 'data';
+  if (whitelist.isWhitelisted(contentRef) && (kind === 'data' || pagesStore.isWhitelisted(contentRef))) return;
+  await listAs(kind, whitelist, pagesStore, [contentRef]);
+}
+
+/** Said when a removal could not reach the unreadable pages list: repair it, then remove again. */
+function pagesUnreadableWarning(what: string): string | null {
+  if (pagesError === null) return null;
+  const warning = `${what}; the pages list is unreadable and was not changed: after repairing it, remove again`;
+  console.error(`[page-gate] ${warning}`);
+  return warning;
 }
 
 // The high-water marks, saved next to the whitelist so a restart resumes from the last
@@ -1408,7 +1421,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
         if (!mark) feedCache.set(hash, point.ref, {}, point.index);
         const contentRef = feedCache.latest(hash)!.ref;
         // One of our own feeds (checked above): what it points at is ours, a page.
-        await listOwnContent(contentRef);
+        await listOwnContent(hash, contentRef);
         const proxyUrl = subpath
           ? `${beeApiUrl}/bzz/${contentRef}/${subpath}`
           : `${beeApiUrl}/bzz/${contentRef}/`;
@@ -1461,7 +1474,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
             const contentRef = feedCache.latest(hash)!.ref;
 
             // List the content as a page so subpath requests work (one of our own feeds).
-            await listOwnContent(contentRef);
+            await listOwnContent(hash, contentRef);
 
             // Proxy directly to the content (don't redirect - keeps feed URL in browser)
             const proxyUrl = subpath
@@ -1610,11 +1623,16 @@ app.delete('/admin/whitelist/:hash', adminLimiter, requireUploadSecret, async (r
 
   try {
     await unlist(whitelist, pagesStore, hash);
+    // Off the whitelist is off the pages too (a page needs both), so this succeeds even while
+    // the pages list is unreadable: an order erasure must not fail on it. Its stale entry
+    // there can only make this same address a page again if it is listed again.
+    const warning = pagesUnreadableWarning(`${hash} removed from the whitelist`);
     res.json({
       success: true,
       message: 'Hash removed from whitelist',
       hash,
-      count: whitelist.count()
+      count: whitelist.count(),
+      ...(warning ? { warning } : {})
     });
   } catch (error) {
     res.status(500).json({
@@ -1630,10 +1648,12 @@ app.delete('/admin/whitelist/:hash', adminLimiter, requireUploadSecret, async (r
 app.delete('/admin/whitelist', adminLimiter, requireUploadSecret, async (_req: Request, res: Response) => {
   try {
     await clearBoth(whitelist, pagesStore);
+    const warning = pagesUnreadableWarning('the whitelist cleared');
     res.json({
       success: true,
       message: 'Whitelist cleared',
-      count: 0
+      count: 0,
+      ...(warning ? { warning } : {})
     });
   } catch (error) {
     res.status(500).json({
@@ -1680,7 +1700,7 @@ app.post('/admin/feeds/:hash/refresh', adminLimiter, requireUploadSecret, async 
       resolveLatest,
       // Reached only for an allowed owner's feed (isAllowedOwner): its content is a page.
       whitelist: async (contentRef) => {
-        await listOwnContent(contentRef);
+        await listOwnContent(hash, contentRef);
       }
     }, expectIndex as number | undefined);
     console.log(`Feed refresh ${result.hash}: refreshed=${result.refreshed} contentRef=${result.contentRef} index=${result.index}`);
