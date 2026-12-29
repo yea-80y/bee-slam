@@ -12,6 +12,7 @@ import { isFeedAddress, subpathStaysInside } from './bee-path.js';
 import { noStoreOnErrors } from './no-store-errors.js';
 import { copyBeeHeaders, EXPOSED_HEADERS } from './bee-headers.js';
 import { BUNDLE_MAX_ROOTS, beeBlobReader, buildBundle, encodeBundle, parseBundleRequest } from './bundle.js';
+import { PageGate, clearBoth, listAs, parseListKind, parsePageGateMode, unlist } from './page-gate.js';
 
 const app = express();
 // First, so every answer below it - a limiter's 429 included - is covered.
@@ -36,6 +37,20 @@ const ALLOWED_FEED_OWNERS = new Set([
 // lookup only. feed-cache.ts also owns the content-ref cache and decides every TTL:
 // 24h for a seeded manifest, 60s for everything else and for the /bzz 404 fallback.
 const feedCache = new FeedCache({ onMarkAdvance: () => scheduleMarksWrite() });
+
+// Which listed addresses /bzz serves as a page (page-gate.ts). The pages list sits beside the
+// whitelist and never changes its format. Under `enforce` a missing pages list refuses to
+// start, as a missing whitelist does: an empty one would refuse every real page.
+const pageGateMode = parsePageGateMode(process.env.PAGE_GATE);
+const pagesPath = process.env.PAGES_PATH ?? join(dirname(whitelistPath), 'pages.json');
+const pages = new WhitelistManager(pagesPath, { allowEmptyStart: pageGateMode !== 'enforce' });
+
+function isOwnFeedManifest(hash: string): boolean {
+  const known = feedCache.lookup(hash);
+  return !!known && ALLOWED_FEED_OWNERS.has(known.owner.toLowerCase());
+}
+
+const pageGate = new PageGate({ mode: pageGateMode, list: whitelist, pages, isOwnFeedManifest });
 
 // The high-water marks, saved next to the whitelist so a restart resumes from the last
 // verified update instead of re-deriving it from bee's lookup, which can land short.
@@ -428,6 +443,10 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
   // read them at all (CORS hides every non-safelisted response header by default).
   // Routes that relay bee keep this list: copyBeeHeaders never copies bee's CORS.
   res.setHeader('Access-Control-Expose-Headers', EXPOSED_HEADERS);
+  // A browser runs a script or applies a style only when its declared type says so, never
+  // by guessing from the bytes (stored data cannot be loaded as one). Checked 2026-12-29: every
+  // script and style of the live app, scanner and site runtime v15 is served with its type.
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   // A browser asks once per 10 minutes, not before every JSON POST (/bytes-bundle).
   res.setHeader('Access-Control-Max-Age', '600');
   if (_req.method === 'OPTIONS') {
@@ -480,7 +499,7 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
  * Health check endpoint
  */
 app.get('/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok', whitelistSize: whitelist.count() });
+  res.json({ status: 'ok', whitelistSize: whitelist.count(), pages: { size: pages.count(), ...pageGate.stats() } });
 });
 
 /**
@@ -689,9 +708,9 @@ app.post('/bzz', requireUploadSecret, uploadLimiter, async (req: Request, res: R
     const result = await uploadResponse.json() as { reference: string };
     const hash = result.reference;
 
-    // Automatically whitelist the uploaded hash
-    await whitelist.add(hash);
-    console.log(`Content uploaded and whitelisted: ${hash}`);
+    // Listed as a page: only the platform's own deploys come through here (upload secret).
+    await listAs('page', whitelist, pages, [hash]);
+    console.log(`Content uploaded and whitelisted as a page: ${hash}`);
 
     res.json({
       success: true,
@@ -1318,6 +1337,15 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
     return;
   }
 
+  // Listed is not enough to be shown as a page (page-gate.ts). Before any bee read below.
+  if (!pageGate.check(hash).serve) {
+    res.status(403).json({
+      error: 'Not a page',
+      message: 'This address holds stored data and is not served as a web page'
+    });
+    return;
+  }
+
   // The gate approved `hash`; a subpath that climbs out of it would have bee serve
   // whatever it climbs to (bee-path.ts). Before any bee read below.
   if (!subpathStaysInside(subpath)) {
@@ -1367,9 +1395,8 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
       if (point) {
         if (!mark) feedCache.set(hash, point.ref, {}, point.index);
         const contentRef = feedCache.latest(hash)!.ref;
-        if (!whitelist.isWhitelisted(contentRef)) {
-          await whitelist.add(contentRef);
-        }
+        // One of our own feeds (checked above): what it points at is ours, a page.
+        await listAs('page', whitelist, pages, [contentRef]);
         const proxyUrl = subpath
           ? `${beeApiUrl}/bzz/${contentRef}/${subpath}`
           : `${beeApiUrl}/bzz/${contentRef}/`;
@@ -1406,7 +1433,9 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
         // Try to detect if this is a feed manifest (checks registry first, then attempts detection)
         const feedInfo = await detectFeedManifest(hash);
 
-        if (feedInfo) {
+        // Only our own feeds: whoever holds another feed's key decides what it points at,
+        // and the content would be listed (below) and served as a page.
+        if (feedInfo && ALLOWED_FEED_OWNERS.has(feedInfo.owner.toLowerCase())) {
           console.log(`Feed manifest ${hash} failed, attempting direct feed resolution...`);
           const mark = feedCache.latest(hash);
           if (mark) refreshInBackground(hash, feedInfo, { viaFallback: true });
@@ -1419,11 +1448,8 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
             if (!mark) feedCache.set(hash, point.ref, { viaFallback: true }, point.index);
             const contentRef = feedCache.latest(hash)!.ref;
 
-            // Whitelist the content reference so subpath requests work
-            if (!whitelist.isWhitelisted(contentRef)) {
-              console.log(`Auto-whitelisting feed content: ${contentRef}`);
-              await whitelist.add(contentRef);
-            }
+            // List the content as a page so subpath requests work (one of our own feeds).
+            await listAs('page', whitelist, pages, [contentRef]);
 
             // Proxy directly to the content (don't redirect - keeps feed URL in browser)
             const proxyUrl = subpath
@@ -1493,25 +1519,47 @@ app.get('/admin/whitelist', adminLimiter, requireUploadSecret, (_req: Request, r
 });
 
 /**
+ * The addresses /bzz may serve as pages (page-gate.ts): each must also be on the whitelist.
+ */
+app.get('/admin/pages', adminLimiter, requireUploadSecret, (_req: Request, res: Response) => {
+  res.json({
+    hashes: pages.getAll(),
+    count: pages.count(),
+    gate: pageGate.stats()
+  });
+});
+
+/**
  * Add a hash to the whitelist
  */
 app.post('/admin/whitelist', adminLimiter, requireUploadSecret, async (req: Request, res: Response) => {
-  const { hash, hashes } = req.body as { hash?: string; hashes?: string[] };
+  const { hash, hashes, kind: rawKind } = req.body as { hash?: string; hashes?: string[]; kind?: unknown };
+
+  // `kind: "page"` also lets /bzz show the address as a web page; none given is data.
+  let kind: ReturnType<typeof parseListKind>;
+  try {
+    kind = parseListKind(rawKind);
+  } catch (error) {
+    res.status(400).json({ error: 'Bad request', message: (error as Error).message });
+    return;
+  }
 
   try {
     if (hashes && Array.isArray(hashes)) {
-      await whitelist.addMany(hashes);
+      await listAs(kind, whitelist, pages, hashes);
       res.json({
         success: true,
-        message: `Added ${hashes.length} hashes to whitelist`,
+        message: `Added ${hashes.length} hashes to whitelist as ${kind}`,
+        kind,
         count: whitelist.count()
       });
     } else if (hash && typeof hash === 'string') {
-      await whitelist.add(hash);
+      await listAs(kind, whitelist, pages, [hash]);
       res.json({
         success: true,
-        message: 'Hash added to whitelist',
+        message: `Hash added to whitelist as ${kind}`,
         hash,
+        kind,
         count: whitelist.count()
       });
     } else {
@@ -1535,7 +1583,7 @@ app.delete('/admin/whitelist/:hash', adminLimiter, requireUploadSecret, async (r
   const hash = req.params.hash;
 
   try {
-    await whitelist.remove(hash);
+    await unlist(whitelist, pages, hash);
     res.json({
       success: true,
       message: 'Hash removed from whitelist',
@@ -1555,7 +1603,7 @@ app.delete('/admin/whitelist/:hash', adminLimiter, requireUploadSecret, async (r
  */
 app.delete('/admin/whitelist', adminLimiter, requireUploadSecret, async (_req: Request, res: Response) => {
   try {
-    await whitelist.clear();
+    await clearBoth(whitelist, pages);
     res.json({
       success: true,
       message: 'Whitelist cleared',
@@ -1604,10 +1652,9 @@ app.post('/admin/feeds/:hash/refresh', adminLimiter, requireUploadSecret, async 
     const result = await refreshFeedManifest(feedCache, hash, {
       isAllowedOwner: (owner) => ALLOWED_FEED_OWNERS.has(owner.toLowerCase()),
       resolveLatest,
+      // Reached only for an allowed owner's feed (isAllowedOwner): its content is a page.
       whitelist: async (contentRef) => {
-        if (!whitelist.isWhitelisted(contentRef)) {
-          await whitelist.add(contentRef);
-        }
+        await listAs('page', whitelist, pages, [contentRef]);
       }
     }, expectIndex as number | undefined);
     console.log(`Feed refresh ${result.hash}: refreshed=${result.refreshed} contentRef=${result.contentRef} index=${result.index}`);
@@ -1625,6 +1672,8 @@ app.post('/admin/feeds/:hash/refresh', adminLimiter, requireUploadSecret, async 
 async function start(): Promise<void> {
   try {
     await whitelist.initialize();
+    await pages.initialize();
+    console.log(`Page gate: ${pageGateMode}, ${pages.count()} pages`);
     loadMarks();
 
     // Pre-warm feed cache so first user request after restart hits cache, not bee's ~3s cold path
@@ -1649,8 +1698,10 @@ async function start(): Promise<void> {
       // Keep the process alive and handle shutdown gracefully. The whitelist is folded into
       // whitelist.json first, before server.close can wait out the stop timeout: after a clean
       // stop that file alone is complete, which is all an older build reads on a rollback.
-      const fold = (): Promise<void> =>
-        whitelist.flush().catch((err) => console.error('Could not fold the whitelist log on shutdown:', err));
+      const fold = (): Promise<void> => Promise.all([
+        whitelist.flush().catch((err) => console.error('Could not fold the whitelist log on shutdown:', err)),
+        pages.flush().catch((err) => console.error('Could not fold the pages log on shutdown:', err)),
+      ]).then(() => undefined);
       const shutdown = (): void => {
         console.log('\nShutting down gracefully...');
         void fold().finally(() => {

@@ -178,7 +178,21 @@ curl -X POST http://localhost:3000/admin/whitelist \
   -d '{"hashes":["<hash1>","<hash2>","<hash3>"]}'
 ```
 
+#### Add a Web Page
+
+`/bzz` serves only pages: listed with `"kind": "page"` (or uploaded through `POST /bzz`).
+An entry with no kind is data, readable at `/bytes` and `/chunks`. `PAGE_GATE` (`off`,
+`log`, `enforce`) decides whether `/bzz` refuses data; see CLAUDE.md "Pages".
+
+```bash
+curl -X POST http://localhost:3000/admin/whitelist \
+  -H "Content-Type: application/json" \
+  -d '{"hashes":["<hash1>"],"kind":"page"}'
+```
+
 #### Remove Hash
+
+Removes it from the whitelist and the pages list.
 
 ```bash
 curl -X DELETE http://localhost:3000/admin/whitelist/<hash>

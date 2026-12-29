@@ -13,10 +13,16 @@ export function copyBeeHeaders(
 ): void {
   from.forEach((value, key) => {
     const k = key.toLowerCase();
-    if (k.startsWith('access-control-') || skip(k)) return;
+    if (k.startsWith('access-control-') || PROXY_OWNED.has(k) || skip(k)) return;
     set(key, value);
   });
 }
+
+/**
+ * Headers the proxy sets on every response for the browser's protection (index.ts). bee's would
+ * replace them (setHeader overwrites), so whatever bee sends for these is never copied.
+ */
+const PROXY_OWNED = new Set(['x-content-type-options']);
 
 /**
  * Response headers a cross-origin browser may read. RateLimit-* (draft-6, as

@@ -125,12 +125,31 @@ curl -X POST http://localhost:3000/admin/whitelist \
   -H "Content-Type: application/json" \
   -d '{"hashes":["hash1...","hash2..."]}'
 
-# Remove hash
+# Add a web page the platform built (also served at /bzz; see "Pages" below)
+curl -X POST http://localhost:3000/admin/whitelist \
+  -H "Content-Type: application/json" \
+  -d '{"hashes":["hash1..."],"kind":"page"}'
+
+# List the pages
+curl http://localhost:3000/admin/pages
+
+# Remove hash (from both lists)
 curl -X DELETE http://localhost:3000/admin/whitelist/<hash>
 
-# Clear entire whitelist
+# Clear entire whitelist (and the pages list)
 curl -X DELETE http://localhost:3000/admin/whitelist
 ```
+
+### Pages (`page-gate.ts`)
+The whitelist says what may be READ. `/bzz` also shows an address as a web page, so it serves
+only PAGES: an address on both the whitelist and `pages.json`, or a known feed manifest of an
+owner in `ALLOWED_FEED_OWNERS`. Pages are what the platform built: uploads through `POST /bzz`,
+our own feeds' content, and `POST /admin/whitelist` entries sent with `"kind": "page"`. No kind
+means `"data"`: readable at `/bytes` and `/chunks`, never served at `/bzz`.
+`PAGE_GATE` says what `/bzz` does with data: `off` (serve it; the default), `log` (serve it and
+log `[page-gate] would refuse`), `enforce` (403 `Not a page`). `/health` reports `pages`
+(`size`, `mode`, `notPage`, `refused`). Run `log` until the log is empty of real pages before
+`enforce`.
 
 ### Content Access (Public API)
 ```bash
@@ -170,13 +189,14 @@ Validation: Enforces 64-character hex format via regex: `/^[0-9a-fA-F]{64}$/`
 
 ### Proxy Server (`index.ts`)
 Route structure:
-- `GET /health` - Health check, returns whitelist size
+- `GET /health` - Health check, returns whitelist size and the page gate's `pages` counters
 - `GET /admin/whitelist` - List all hashes
-- `POST /admin/whitelist` - Add hash(es)
-- `DELETE /admin/whitelist/:hash` - Remove specific hash
-- `DELETE /admin/whitelist` - Clear all
+- `GET /admin/pages` - List the pages (each also on the whitelist) and the gate's counters
+- `POST /admin/whitelist` - Add hash(es); `"kind": "page"` makes them pages, none means data
+- `DELETE /admin/whitelist/:hash` - Remove specific hash, from both lists
+- `DELETE /admin/whitelist` - Clear all, both lists
 - `POST /admin/feeds/:hash/refresh` - Drop a feed manifest's cached content ref and re-resolve it (TTL rules in `feed-cache.ts`)
-- `USE /bzz/:hash` - Proxies to Bee node if whitelisted (handles subpaths)
+- `USE /bzz/:hash` - Proxies to Bee node if whitelisted AND a page (handles subpaths)
 
 **Routing note**: Express 5 changed wildcard handling. Use `app.use('/bzz/:hash', ...)` instead of `app.get('/bzz/:hash/*', ...)` to handle subpaths. Extract subpath from `req.path`.
 
@@ -227,6 +247,8 @@ docker exec bee-proxy ping bee-node  # Test internal DNS
 - `BEE_API_URL` - Internal URL to Bee node (default: `http://bee-node:1633`)
 - `WHITELIST_PATH` - Path to the snapshot (default: `/data/whitelist.json`); the log is `<WHITELIST_PATH>.log`
 - `WHITELIST_ALLOW_EMPTY` - Set to `1` for the FIRST start of a fresh install only. Without it the proxy refuses to start when no whitelist exists, because a wrong volume mount looks the same and an empty gateway reads every real chunk as absent
+- `PAGE_GATE` - `off` (default), `log` or `enforce`; any other value refuses to start. Under `enforce` a missing pages list refuses to start too (an empty one would refuse every real page)
+- `PAGES_PATH` - The pages list (default: `pages.json` beside the whitelist); the log is `<PAGES_PATH>.log`. Back it up with the whitelist
 
 ### ENS Test Script (`test-ens.ts`)
 - `PROXY_URL` - Proxy base URL (default: `http://localhost:3000`)
