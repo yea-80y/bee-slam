@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PageGate, clearBoth, listAs, parseListKind, parsePageGateMode, unlist, type WritableHashSet } from '../src/page-gate.js';
+import { PageGate, clearBoth, guardedPages, listAs, pageGateStartProblem, parseListKind, parsePageGateMode, unlist, type WritableHashSet } from '../src/page-gate.js';
 
 const A = 'a'.repeat(64);
 const B = 'b'.repeat(64);
@@ -118,4 +118,48 @@ test('removing and clearing take the pages list first, so a crash between leaves
   await clearBoth(list, pages);
   assert.deepEqual(log.slice(-2), ['pages0', 'list0']);
   assert.equal(list.has.size + pages.has.size, 0);
+});
+
+const ok = { mode: 'enforce' as const, pagesCount: 3, pagesError: null, uploadSecretSet: true, allowEmpty: false };
+
+test('enforce starts with a loaded, non-empty pages list and an upload secret', () => {
+  assert.equal(pageGateStartProblem(ok), null);
+});
+
+test('enforce refuses to start on an unreadable pages list, naming the restore', () => {
+  assert.match(pageGateStartProblem({ ...ok, pagesError: 'pages.json is not valid JSON' }) ?? '', /pages list.*not valid JSON.*backup/);
+});
+
+test('enforce refuses to start without an upload secret: every admin call would be allowed', () => {
+  assert.match(pageGateStartProblem({ ...ok, uploadSecretSet: false }) ?? '', /UPLOAD_SECRET/);
+});
+
+test('enforce refuses an empty pages list unless PAGES_ALLOW_EMPTY says it is a fresh install', () => {
+  const empty = pageGateStartProblem({ ...ok, pagesCount: 0 }) ?? '';
+  assert.match(empty, /empty pages list.*PAGES_ALLOW_EMPTY=1/);
+  assert.doesNotMatch(empty, /WHITELIST_ALLOW_EMPTY/);
+  assert.equal(pageGateStartProblem({ ...ok, pagesCount: 0, allowEmpty: true }), null);
+});
+
+test('off and log never stop the gateway over the pages list', () => {
+  for (const mode of ['off', 'log'] as const) {
+    assert.equal(pageGateStartProblem({ mode, pagesCount: 0, pagesError: 'broken', uploadSecretSet: false, allowEmpty: false }), null);
+  }
+});
+
+test('an unreadable pages list makes nothing a page and is never written', async () => {
+  const log: string[] = [];
+  const inner = recordingSet('pages', log);
+  inner.has.add(A);
+  let broken = true;
+  const guarded = guardedPages(inner, () => broken);
+  assert.equal(guarded.isWhitelisted(A), false);
+  await guarded.addMany([B]);
+  await guarded.remove(A);
+  await guarded.clear();
+  assert.deepEqual(log, [], 'nothing written while broken');
+  broken = false;
+  assert.equal(guarded.isWhitelisted(A), true);
+  await guarded.addMany([B]);
+  assert.deepEqual(log, ['pages+1']);
 });

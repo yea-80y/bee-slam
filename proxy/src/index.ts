@@ -4,7 +4,7 @@ import { gunzipSync } from 'zlib';
 import { promises as fsp, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { WhitelistManager } from './whitelist.js';
-import { FeedCache, SEEDED_FEED_MANIFESTS, isManifestHash, refreshFeedManifest, type CacheOptions, type FeedInfo } from './feed-cache.js';
+import { FeedCache, SEEDED_FEED_MANIFESTS, isManifestHash, isSeededFeedManifest, refreshFeedManifest, type CacheOptions, type FeedInfo } from './feed-cache.js';
 import { readFeedUpdate, walkFeedForward, type FeedPoint } from './feed-walk.js';
 import { secretMatches } from './upload-secret.js';
 import { requestOrigin } from './request-origin.js';
@@ -12,7 +12,7 @@ import { isFeedAddress, subpathStaysInside } from './bee-path.js';
 import { noStoreOnErrors } from './no-store-errors.js';
 import { copyBeeHeaders, EXPOSED_HEADERS } from './bee-headers.js';
 import { BUNDLE_MAX_ROOTS, beeBlobReader, buildBundle, encodeBundle, parseBundleRequest } from './bundle.js';
-import { PageGate, clearBoth, listAs, parseListKind, parsePageGateMode, unlist } from './page-gate.js';
+import { PageGate, clearBoth, guardedPages, listAs, pageGateStartProblem, parseListKind, parsePageGateMode, unlist } from './page-gate.js';
 
 const app = express();
 // First, so every answer below it - a limiter's 429 included - is covered.
@@ -39,18 +39,29 @@ const ALLOWED_FEED_OWNERS = new Set([
 const feedCache = new FeedCache({ onMarkAdvance: () => scheduleMarksWrite() });
 
 // Which listed addresses /bzz serves as a page (page-gate.ts). The pages list sits beside the
-// whitelist and never changes its format. Under `enforce` a missing pages list refuses to
-// start, as a missing whitelist does: an empty one would refuse every real page.
+// whitelist and never changes its format. A missing one starts empty; `enforce` then refuses
+// to start (pageGateStartProblem), since an empty list would refuse every real page.
 const pageGateMode = parsePageGateMode(process.env.PAGE_GATE);
 const pagesPath = process.env.PAGES_PATH ?? join(dirname(whitelistPath), 'pages.json');
-const pages = new WhitelistManager(pagesPath, { allowEmptyStart: pageGateMode !== 'enforce' });
+const pages = new WhitelistManager(pagesPath, { allowEmptyStart: true });
+// Set when the pages list does not load (off and log carry on without it; enforce refuses).
+let pagesError: string | null = null;
+const pagesStore = guardedPages(pages, () => pagesError !== null);
 
+// Only a SEEDED manifest (feed-cache.ts, fixed at build time) of our own owner. Not one detected
+// at runtime: detection matches text in an address's bytes, which bee may read as something else.
 function isOwnFeedManifest(hash: string): boolean {
-  const known = feedCache.lookup(hash);
-  return !!known && ALLOWED_FEED_OWNERS.has(known.owner.toLowerCase());
+  if (!isSeededFeedManifest(hash)) return false;
+  return ALLOWED_FEED_OWNERS.has(SEEDED_FEED_MANIFESTS[hash.toLowerCase()].owner.toLowerCase());
 }
 
-const pageGate = new PageGate({ mode: pageGateMode, list: whitelist, pages, isOwnFeedManifest });
+const pageGate = new PageGate({ mode: pageGateMode, list: whitelist, pages: pagesStore, isOwnFeedManifest });
+
+/** Our own feed's content is a page. Written only when it is not one yet: a request never waits on a write it does not need. */
+async function listOwnContent(contentRef: string): Promise<void> {
+  if (whitelist.isWhitelisted(contentRef) && pagesStore.isWhitelisted(contentRef)) return;
+  await listAs('page', whitelist, pagesStore, [contentRef]);
+}
 
 // The high-water marks, saved next to the whitelist so a restart resumes from the last
 // verified update instead of re-deriving it from bee's lookup, which can land short.
@@ -499,7 +510,8 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
  * Health check endpoint
  */
 app.get('/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok', whitelistSize: whitelist.count(), pages: { size: pages.count(), ...pageGate.stats() } });
+  // The page gate's state is on GET /admin/pages only: whether it enforces is not public.
+  res.json({ status: 'ok', whitelistSize: whitelist.count() });
 });
 
 /**
@@ -709,7 +721,7 @@ app.post('/bzz', requireUploadSecret, uploadLimiter, async (req: Request, res: R
     const hash = result.reference;
 
     // Listed as a page: only the platform's own deploys come through here (upload secret).
-    await listAs('page', whitelist, pages, [hash]);
+    await listAs('page', whitelist, pagesStore, [hash]);
     console.log(`Content uploaded and whitelisted as a page: ${hash}`);
 
     res.json({
@@ -1396,7 +1408,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
         if (!mark) feedCache.set(hash, point.ref, {}, point.index);
         const contentRef = feedCache.latest(hash)!.ref;
         // One of our own feeds (checked above): what it points at is ours, a page.
-        await listAs('page', whitelist, pages, [contentRef]);
+        await listOwnContent(contentRef);
         const proxyUrl = subpath
           ? `${beeApiUrl}/bzz/${contentRef}/${subpath}`
           : `${beeApiUrl}/bzz/${contentRef}/`;
@@ -1449,7 +1461,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
             const contentRef = feedCache.latest(hash)!.ref;
 
             // List the content as a page so subpath requests work (one of our own feeds).
-            await listAs('page', whitelist, pages, [contentRef]);
+            await listOwnContent(contentRef);
 
             // Proxy directly to the content (don't redirect - keeps feed URL in browser)
             const proxyUrl = subpath
@@ -1522,6 +1534,11 @@ app.get('/admin/whitelist', adminLimiter, requireUploadSecret, (_req: Request, r
  * The addresses /bzz may serve as pages (page-gate.ts): each must also be on the whitelist.
  */
 app.get('/admin/pages', adminLimiter, requireUploadSecret, (_req: Request, res: Response) => {
+  if (pagesError !== null) {
+    // Never a partial list: a backfill or census must not read one as the whole.
+    res.status(503).json({ error: 'Pages list unreadable', message: pagesError, gate: pageGate.stats() });
+    return;
+  }
   res.json({
     hashes: pages.getAll(),
     count: pages.count(),
@@ -1545,8 +1562,16 @@ app.post('/admin/whitelist', adminLimiter, requireUploadSecret, async (req: Requ
   }
 
   try {
+    // A page while the pages list is unreadable: listed for reading only, and the caller is
+    // told, so a deploy knows its page was not recorded (page-gate.ts guardedPages).
+    const notRecorded = (): boolean => {
+      if (kind !== 'page' || pagesError === null) return false;
+      res.status(503).json({ error: 'Pages list unreadable', message: `listed for reading only, not as a page: ${pagesError}` });
+      return true;
+    };
     if (hashes && Array.isArray(hashes)) {
-      await listAs(kind, whitelist, pages, hashes);
+      await listAs(kind, whitelist, pagesStore, hashes);
+      if (notRecorded()) return;
       res.json({
         success: true,
         message: `Added ${hashes.length} hashes to whitelist as ${kind}`,
@@ -1554,7 +1579,8 @@ app.post('/admin/whitelist', adminLimiter, requireUploadSecret, async (req: Requ
         count: whitelist.count()
       });
     } else if (hash && typeof hash === 'string') {
-      await listAs(kind, whitelist, pages, [hash]);
+      await listAs(kind, whitelist, pagesStore, [hash]);
+      if (notRecorded()) return;
       res.json({
         success: true,
         message: `Hash added to whitelist as ${kind}`,
@@ -1583,7 +1609,7 @@ app.delete('/admin/whitelist/:hash', adminLimiter, requireUploadSecret, async (r
   const hash = req.params.hash;
 
   try {
-    await unlist(whitelist, pages, hash);
+    await unlist(whitelist, pagesStore, hash);
     res.json({
       success: true,
       message: 'Hash removed from whitelist',
@@ -1603,7 +1629,7 @@ app.delete('/admin/whitelist/:hash', adminLimiter, requireUploadSecret, async (r
  */
 app.delete('/admin/whitelist', adminLimiter, requireUploadSecret, async (_req: Request, res: Response) => {
   try {
-    await clearBoth(whitelist, pages);
+    await clearBoth(whitelist, pagesStore);
     res.json({
       success: true,
       message: 'Whitelist cleared',
@@ -1654,7 +1680,7 @@ app.post('/admin/feeds/:hash/refresh', adminLimiter, requireUploadSecret, async 
       resolveLatest,
       // Reached only for an allowed owner's feed (isAllowedOwner): its content is a page.
       whitelist: async (contentRef) => {
-        await listAs('page', whitelist, pages, [contentRef]);
+        await listOwnContent(contentRef);
       }
     }, expectIndex as number | undefined);
     console.log(`Feed refresh ${result.hash}: refreshed=${result.refreshed} contentRef=${result.contentRef} index=${result.index}`);
@@ -1672,8 +1698,21 @@ app.post('/admin/feeds/:hash/refresh', adminLimiter, requireUploadSecret, async 
 async function start(): Promise<void> {
   try {
     await whitelist.initialize();
-    await pages.initialize();
-    console.log(`Page gate: ${pageGateMode}, ${pages.count()} pages`);
+    try {
+      await pages.initialize();
+    } catch (err) {
+      pagesError = (err as Error).message;
+      console.error(`Page gate: the pages list did not load (${pagesError}). Nothing is a page, and the file is left untouched until it is repaired`);
+    }
+    const startProblem = pageGateStartProblem({
+      mode: pageGateMode,
+      pagesCount: pages.count(),
+      pagesError,
+      uploadSecretSet: uploadSecret !== '',
+      allowEmpty: process.env.PAGES_ALLOW_EMPTY === '1',
+    });
+    if (startProblem) throw new Error(startProblem);
+    console.log(`Page gate: ${pageGateMode}, ${pagesError === null ? `${pages.count()} pages` : 'pages list unreadable'}`);
     loadMarks();
 
     // Pre-warm feed cache so first user request after restart hits cache, not bee's ~3s cold path
@@ -1700,7 +1739,8 @@ async function start(): Promise<void> {
       // stop that file alone is complete, which is all an older build reads on a rollback.
       const fold = (): Promise<void> => Promise.all([
         whitelist.flush().catch((err) => console.error('Could not fold the whitelist log on shutdown:', err)),
-        pages.flush().catch((err) => console.error('Could not fold the pages log on shutdown:', err)),
+        // Never over an unreadable list: it is kept as it was for repair.
+        pagesError === null ? pages.flush().catch((err) => console.error('Could not fold the pages log on shutdown:', err)) : undefined,
       ]).then(() => undefined);
       const shutdown = (): void => {
         console.log('\nShutting down gracefully...');

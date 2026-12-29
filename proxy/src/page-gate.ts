@@ -99,6 +99,44 @@ export class PageGate {
 }
 
 /**
+ * Why the gateway must not start with this page gate, or null. Off and log never stop the
+ * gateway over the pages list: it is not in use yet, and every read would go down with it.
+ */
+export function pageGateStartProblem(o: {
+  mode: PageGateMode;
+  pagesCount: number;
+  pagesError: string | null;
+  uploadSecretSet: boolean;
+  allowEmpty: boolean;
+}): string | null {
+  if (o.mode !== 'enforce') return null;
+  if (o.pagesError !== null) {
+    return `PAGE_GATE=enforce needs its pages list, which did not load (${o.pagesError}). Restore pages.json and pages.json.log from the backup, or start under PAGE_GATE=log`;
+  }
+  if (!o.uploadSecretSet) {
+    return 'PAGE_GATE=enforce needs UPLOAD_SECRET: without it every admin call is allowed, so anyone could list a page';
+  }
+  if (o.pagesCount === 0 && !o.allowEmpty) {
+    return 'PAGE_GATE=enforce with an empty pages list would refuse every page. Run the page backfill under PAGE_GATE=log first; on a fresh install, start once with PAGES_ALLOW_EMPTY=1';
+  }
+  return null;
+}
+
+/**
+ * The pages list as the gate and its writers see it. While it is unreadable (off or log only:
+ * enforce refuses to start), nothing is a page and nothing is written to it, so the damaged
+ * file stays exactly as it was until it is repaired.
+ */
+export function guardedPages(pages: WritableHashSet, broken: () => boolean): WritableHashSet {
+  return {
+    isWhitelisted: (hash) => !broken() && pages.isWhitelisted(hash),
+    addMany: async (hashes) => { if (!broken()) await pages.addMany(hashes); },
+    remove: async (hash) => { if (!broken()) await pages.remove(hash); },
+    clear: async () => { if (!broken()) await pages.clear(); },
+  };
+}
+
+/**
  * List `hashes` as `kind`. The whitelist first, then the pages list: a crash between the two
  * leaves an address listed as data, which is the safe side.
  */
