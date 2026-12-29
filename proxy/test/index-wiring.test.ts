@@ -41,8 +41,9 @@ test('every admin route counts the attempt BEFORE it checks the secret', () => {
   for (const [method, path] of admin) {
     assert.equal(guardsOf(method, path), 'adminLimiter, requireUploadSecret,', `${method} ${path}`);
   }
-  // The two sync/no-param admin routes, matched loosely (no `async` on the GET).
+  // The sync/no-param admin routes, matched loosely (no `async` on the GETs).
   assert.match(source, /app\.get\('\/admin\/whitelist', adminLimiter, requireUploadSecret,/);
+  assert.match(source, /app\.get\('\/admin\/pages', adminLimiter, requireUploadSecret,/);
   assert.match(source, /app\.delete\('\/admin\/whitelist', adminLimiter, requireUploadSecret,/);
   assert.doesNotMatch(source, /requireUploadSecret, adminLimiter/, 'no admin route may check the secret first');
 });
@@ -66,7 +67,8 @@ test('the refresh route wires the real owner allowlist, resolver and whitelist',
   const body = routeBody('post', '/admin/feeds/:hash/refresh');
   assert.match(body, /isAllowedOwner: \(owner\) => ALLOWED_FEED_OWNERS\.has\(owner\.toLowerCase\(\)\)/);
   assert.match(body, /^\s*resolveLatest,$/m);
-  assert.match(body, /await whitelist\.add\(contentRef\)/);
+  // An allowed owner's feed content: listed as a page (page-gate.ts).
+  assert.match(body, /await listOwnContent\(hash, contentRef\)/);
 });
 
 test('the /bzz 404 fallback caches with viaFallback, so it never pins a ref for 24h', () => {
@@ -171,7 +173,7 @@ test('shutdown folds the whitelist log into the snapshot before closing the serv
   const start = source.indexOf('const shutdown = (): void => {');
   assert.ok(start >= 0, 'shutdown handler not found');
   const body = source.slice(start, source.indexOf('\n      };', start));
-  assert.match(source, /const fold = \(\): Promise<void> =>\s*whitelist\.flush\(\)/);
+  assert.match(source, /const fold = \(\): Promise<void> => Promise\.all\(\[\s*whitelist\.flush\(\)[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*pagesError === null \? pages\.flush\(\)/);
   const close = body.indexOf('server.close(');
   const first = body.indexOf('fold()');
   assert.ok(first >= 0 && first < close, 'server.close runs before the first fold');
@@ -276,4 +278,141 @@ test('every route that reads bee for a client hash refuses before its first bee 
     const firstRead = body.search(/fetchWithTimeout\(|fetch\(/);
     assert.ok(firstRead > gate, `${path}: bee is read before the gate`);
   }
+});
+
+// The page gate (page-gate.ts): a listed address is shown as a web page only when it is a page.
+
+test('/bzz asks the page gate after the list check and before any bee read', () => {
+  const bzz = routeBody('use', '/bzz/:hash');
+  const listed = bzz.indexOf('if (!isHashAllowed(hash)) {');
+  const page = bzz.indexOf('if (!pageGate.check(hash).serve) {');
+  assert.ok(page > listed, 'after the list check');
+  assert.ok(bzz.slice(page, page + 300).includes('res.status(403)'), 'refused');
+  assert.ok(bzz.search(/fetchWithTimeout\(|fetch\(|resolveLatest\(|feedCache\.latest\(/) > page, 'before any bee read or cached answer');
+  // /bzz is the only route that serves pages, so the only one that asks.
+  assert.equal([...source.matchAll(/pageGate\.check\(/g)].length, 1);
+});
+
+test('only our own uploads and our own feeds\' content are listed as pages', () => {
+  // POST /bzz (upload secret), and listOwnContent: the three places that list an allowed
+  // owner's feed content (the fast path, the 404 fallback, the refresh route).
+  assert.equal([...source.matchAll(/listAs\('page'/g)].length, 1);
+  assert.ok(routeBody('post', '/bzz').includes("listAs('page', whitelist, pagesStore, [hash])"));
+  const helper = source.slice(source.indexOf('async function listOwnContent('), source.indexOf('\n}', source.indexOf('async function listOwnContent(')));
+  // A page's content is a page; a manifest that is not one lists its content as data only.
+  assert.match(helper, /const kind = pageGate\.isPage\(manifest\) \? 'page' : 'data';/);
+  assert.match(helper, /await listAs\(kind, whitelist, pagesStore, \[contentRef\]\);/);
+  assert.equal([...source.matchAll(/await listOwnContent\(hash, contentRef\)/g)].length, 3);
+  for (const [method, path] of [['post', '/bytes'], ['post', '/feeds']] as const) {
+    const body = routeBody(method, path);
+    assert.ok(body.includes('await whitelist.add('), `${path} still lists what it stores`);
+    assert.doesNotMatch(body, /listAs\(|pages\./, `${path} lists data only`);
+  }
+  // The SOC route closes with `\n  }\n);`, not `\n});`: take it up to the next route.
+  const socStart = source.indexOf("app.post('/soc/:owner/:id'");
+  const soc = source.slice(socStart, source.indexOf("app.use('/bzz/:hash'", socStart));
+  assert.ok(soc.includes('await whitelist.add(imageRef);'), 'a SOC\'s picture is still listed');
+  assert.doesNotMatch(soc, /listAs\(|pages\./, 'a SOC\'s picture is data');
+  // The pages list is written through listAs/unlist/clearBoth alone.
+  assert.doesNotMatch(source, /pages\.(add|addMany|remove|clear)\(/);
+});
+
+test('the /bzz 404 fallback resolves and lists only our own feeds', () => {
+  const bzz = routeBody('use', '/bzz/:hash');
+  const detect = bzz.indexOf('const feedInfo = await detectFeedManifest(hash);');
+  const owner = bzz.indexOf('if (feedInfo && ALLOWED_FEED_OWNERS.has(feedInfo.owner.toLowerCase())) {');
+  assert.ok(detect >= 0 && owner > detect, 'owner checked right after detection');
+  const listed = bzz.indexOf('listOwnContent(', owner);
+  assert.ok(listed > owner, 'the fallback lists content only inside the owner check');
+  assert.equal(bzz.slice(detect, owner).indexOf('listOwnContent('), -1, 'and never before it');
+  assert.ok(bzz.indexOf('resolveLatest(feedInfo', owner) > owner, 'and resolves only inside it');
+});
+
+test('the registry fast path and the refresh route list content only for allowed owners', () => {
+  const bzz = routeBody('use', '/bzz/:hash');
+  const fast = bzz.indexOf("console.log(`Registry fast-path:");
+  const fastList = bzz.lastIndexOf('listOwnContent(', fast);
+  const ownerCheck = bzz.lastIndexOf('ALLOWED_FEED_OWNERS.has(', fastList);
+  assert.ok(ownerCheck >= 0 && ownerCheck < fastList, 'fast path is behind an owner check');
+  const refresh = routeBody('post', '/admin/feeds/:hash/refresh');
+  assert.match(refresh, /isAllowedOwner: \(owner\) => ALLOWED_FEED_OWNERS\.has\(owner\.toLowerCase\(\)\)/);
+});
+
+test('the list route takes a kind, data unless it says page, and refuses any other', () => {
+  const body = routeBody('post', '/admin/whitelist');
+  const parse = body.indexOf('kind = parseListKind(rawKind);');
+  assert.ok(parse >= 0, 'kind parsed');
+  assert.ok(body.slice(parse, parse + 250).includes('res.status(400)'), 'a bad kind is refused');
+  const writes = [...body.matchAll(/listAs\(kind, whitelist, pagesStore, /g)].map((m) => m.index!);
+  assert.equal(writes.length, 2, 'both the one and the many form');
+  assert.ok(writes.every((i) => i > parse), 'written only after the kind is known');
+  assert.doesNotMatch(body, /whitelist\.(add|addMany)\(/, 'never around the kind');
+  // A page that could not be recorded is not answered 200 (the pages list is unreadable).
+  assert.equal([...body.matchAll(/if \(notRecorded\(\)\) return;/g)].length, 2);
+  assert.match(body, /if \(kind !== 'page' \|\| pagesError === null\) return false;\s*res\.status\(503\)/);
+});
+
+test('removing an address or clearing the list takes it off both lists', () => {
+  assert.match(routeBody('delete', '/admin/whitelist/:hash'), /await unlist\(whitelist, pagesStore, hash\);/);
+  assert.doesNotMatch(routeBody('delete', '/admin/whitelist/:hash'), /whitelist\.remove\(/);
+  const clearStart = source.indexOf("app.delete('/admin/whitelist', ");
+  const clear = source.slice(clearStart, source.indexOf('\n});', clearStart));
+  assert.match(clear, /await clearBoth\(whitelist, pagesStore\);/);
+  assert.doesNotMatch(clear, /whitelist\.clear\(/);
+});
+
+test('the pages list loads with the whitelist, and the start rules run before listening', () => {
+  assert.match(source, /const pageGateMode = parsePageGateMode\(process\.env\.PAGE_GATE\);/);
+  // A missing list starts empty; pageGateStartProblem refuses an empty one under enforce.
+  assert.match(source, /new WhitelistManager\(pagesPath, \{ allowEmptyStart: true \}\)/);
+  const start = source.indexOf('await whitelist.initialize();');
+  const init = source.indexOf('await pages.initialize();');
+  const rule = source.indexOf('if (startProblem) throw new Error(startProblem);');
+  assert.ok(start >= 0 && init > start && rule > init, 'pages loaded, then the rules');
+  assert.ok(rule < source.indexOf('app.listen(', start), 'before listening');
+  const call = source.slice(source.indexOf('const startProblem = pageGateStartProblem({'), rule);
+  assert.match(call, /pagesCount: pages\.count\(\),/);
+  assert.match(call, /pagesError,/);
+  assert.match(call, /uploadSecretSet: uploadSecret !== '',/);
+  assert.match(call, /allowEmpty: process\.env\.PAGES_ALLOW_EMPTY === '1',/);
+  // An unreadable list is recorded, never folded over on shutdown.
+  assert.match(source.slice(init, rule), /pagesError = \(err as Error\)\.message;/);
+  assert.match(source, /pagesError === null \? pages\.flush\(\)/);
+});
+
+test('the gate reads the real whitelist, the guarded pages list, and only SEEDED feeds of ours', () => {
+  assert.match(source, /new PageGate\(\{ mode: pageGateMode, list: whitelist, pages: pagesStore, isOwnFeedManifest \}\)/);
+  assert.match(source, /const pagesStore = guardedPages\(pages, \(\) => pagesError !== null\);/);
+  const start = source.indexOf('function isOwnFeedManifest(hash: string): boolean {');
+  const body = source.slice(start, source.indexOf('\n}', start));
+  // Never the runtime registry (feedCache.lookup): detection matches text in a hash's bytes.
+  assert.doesNotMatch(body, /feedCache|lookup/);
+  assert.match(body, /if \(!isSeededFeedManifest\(hash\)\) return false;/);
+  assert.match(body, /ALLOWED_FEED_OWNERS\.has\(SEEDED_FEED_MANIFESTS\[hash\.toLowerCase\(\)\]\.owner\.toLowerCase\(\)\)/);
+});
+
+test('the page gate state is admin-only, and never a partial list', () => {
+  const health = source.slice(source.indexOf("app.get('/health'"), source.indexOf('\n});', source.indexOf("app.get('/health'")));
+  assert.doesNotMatch(health, /pageGate\.|pages\.|pagesStore|pagesError/);
+  const admin = source.slice(source.indexOf("app.get('/admin/pages'"), source.indexOf('\n});', source.indexOf("app.get('/admin/pages'")));
+  const broken = admin.indexOf('if (pagesError !== null) {');
+  assert.ok(broken >= 0 && admin.slice(broken, broken + 250).includes('res.status(503)'));
+  assert.ok(admin.indexOf('pages.getAll()') > broken, 'the list only when it loaded');
+});
+
+test('own feed content is written only when it is not a page yet', () => {
+  const helper = source.slice(source.indexOf('async function listOwnContent('), source.indexOf('\n}', source.indexOf('async function listOwnContent(')));
+  assert.match(helper, /if \(whitelist\.isWhitelisted\(contentRef\) && \(kind === 'data' \|\| pagesStore\.isWhitelisted\(contentRef\)\)\) return;/);
+});
+
+test('a removal while the pages list is unreadable still succeeds, with a warning', () => {
+  for (const body of [routeBody('delete', '/admin/whitelist/:hash'),
+    source.slice(source.indexOf("app.delete('/admin/whitelist', "), source.indexOf('\n});', source.indexOf("app.delete('/admin/whitelist', ")))]) {
+    assert.match(body, /const warning = pagesUnreadableWarning\(/);
+    assert.match(body, /\.\.\.\(warning \? \{ warning \} : \{\}\)/);
+    assert.doesNotMatch(body, /res\.status\(503\)/, 'an order erasure must not fail on it');
+  }
+  const fn = source.slice(source.indexOf('function pagesUnreadableWarning('), source.indexOf('\n}', source.indexOf('function pagesUnreadableWarning(')));
+  assert.match(fn, /if \(pagesError === null\) return null;/);
+  assert.match(fn, /console\.error\(/);
 });
