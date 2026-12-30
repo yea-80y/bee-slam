@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { isBatchId, isWholeNumber } from '../src/bee-path.js';
 
 const source = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
@@ -36,6 +37,8 @@ test('every admin route counts the attempt BEFORE it checks the secret', () => {
     ['patch', '/stamps/dilute/:batchId/:depth'],
     ['post', '/admin/whitelist'],
     ['delete', '/admin/whitelist/:hash'],
+    ['post', '/admin/never-show'],
+    ['delete', '/admin/never-show/:hash'],
     ['post', '/admin/feeds/:hash/refresh'],
   ] as const;
   for (const [method, path] of admin) {
@@ -45,6 +48,7 @@ test('every admin route counts the attempt BEFORE it checks the secret', () => {
   assert.match(source, /app\.get\('\/admin\/whitelist', adminLimiter, requireUploadSecret,/);
   assert.match(source, /app\.get\('\/admin\/pages', adminLimiter, requireUploadSecret,/);
   assert.match(source, /app\.delete\('\/admin\/whitelist', adminLimiter, requireUploadSecret,/);
+  assert.match(source, /app\.get\('\/admin\/never-show', adminLimiter, requireUploadSecret,/);
   assert.doesNotMatch(source, /requireUploadSecret, adminLimiter/, 'no admin route may check the secret first');
 });
 
@@ -173,7 +177,7 @@ test('shutdown folds the whitelist log into the snapshot before closing the serv
   const start = source.indexOf('const shutdown = (): void => {');
   assert.ok(start >= 0, 'shutdown handler not found');
   const body = source.slice(start, source.indexOf('\n      };', start));
-  assert.match(source, /const fold = \(\): Promise<void> => Promise\.all\(\[\s*whitelist\.flush\(\)[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*pagesError === null \? pages\.flush\(\)/);
+  assert.match(source, /const fold = \(\): Promise<void> => Promise\.all\(\[\s*whitelist\.flush\(\)[^\n]*\n\s*neverShow\.flush\(\)[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*pagesError === null \? pages\.flush\(\)/);
   const close = body.indexOf('server.close(');
   const first = body.indexOf('fold()');
   assert.ok(first >= 0 && first < close, 'server.close runs before the first fold');
@@ -189,7 +193,7 @@ test('an empty start needs WHITELIST_ALLOW_EMPTY=1, never a default', () => {
   assert.match(source, /new WhitelistManager\(whitelistPath, \{ allowEmptyStart: process\.env\.WHITELIST_ALLOW_EMPTY === '1' \}\)/);
 });
 
-test('the bundle route: its own limiter, never cached, gated on the whitelist alone', () => {
+test('the bundle route: its own limiter, never cached, gated on the whitelist and the never-show list alone', () => {
   assert.equal(guardsOf('post', '/bytes-bundle'), 'bundleLimiter,');
   const body = routeBody('post', '/bytes-bundle');
   assert.ok(body.indexOf("res.setHeader('Cache-Control', 'no-store');") >= 0, 'no-store');
@@ -197,7 +201,7 @@ test('the bundle route: its own limiter, never cached, gated on the whitelist al
     body.indexOf("res.setHeader('Cache-Control', 'no-store');") < body.indexOf('parseBundleRequest('),
     'set first, so the 400 is not cacheable either',
   );
-  assert.match(body, /isListed: \(root\) => whitelist\.isWhitelisted\(root\),/, 'the list, never feed-manifest detection');
+  assert.match(body, /isListed: \(root\) => whitelist\.isWhitelisted\(root\) && !isRemoved\(root\),/, 'the lists, never feed-manifest detection');
   assert.doesNotMatch(body, /isHashAllowed|detectFeedManifest/);
   const limiter = source.slice(source.indexOf('const bundleLimiter = rateLimit({'), source.indexOf('});', source.indexOf('const bundleLimiter = rateLimit({')));
   assert.match(limiter, /standardHeaders: true,/);
@@ -205,6 +209,21 @@ test('the bundle route: its own limiter, never cached, gated on the whitelist al
   // WoCo #1061: a 20,000-order dashboard (200 bundles) fits one window at 75% of this.
   assert.match(limiter, /windowMs: 60 \* 1000,\s*max: 300,/);
   assert.match(source, /console\.log\('  - Bundles: 300 req\/1min per IP'\);/, 'the startup line says what runs');
+});
+
+test('/bzz: what a feed points at is asked about before bee is asked for it, on all three ways there', () => {
+  const start = source.indexOf("app.use('/bzz/:hash'");
+  const body = source.slice(start, source.indexOf("app.get('/admin/whitelist'", start));
+  const fetched = [...body.matchAll(/\/bzz\/\$\{(cachedContentRef|contentRef)\}\/\$\{subpath\}/g)];
+  assert.equal(fetched.length, 3);
+  let from = 0;
+  for (const f of fetched) {
+    const asked = body.slice(from, f.index).lastIndexOf(`if (refuseRemovedTarget(hash, ${f[1]}, res)) return;`);
+    assert.ok(asked >= 0, `${f[1]} at ${f.index} is served without asking`);
+    from = f.index;
+  }
+  assert.doesNotMatch(body, /listOwnContent\(hash, contentRef\);\s*if \(refuseRemovedTarget/, 'nor listed first');
+  assert.match(source, /return !isOwnFeedManifest\(feedManifest\) && refuseRemoved\(ref, res\);/, 'our own app is out of its reach');
 });
 
 test('a browser caches the CORS preflight instead of asking before every bundle', () => {
@@ -415,4 +434,30 @@ test('a removal while the pages list is unreadable still succeeds, with a warnin
   const fn = source.slice(source.indexOf('function pagesUnreadableWarning('), source.indexOf('\n}', source.indexOf('function pagesUnreadableWarning(')));
   assert.match(fn, /if \(pagesError === null\) return null;/);
   assert.match(fn, /console\.error\(/);
+});
+
+test('no log line prints the headers a caller sent: they carry the upload secret', () => {
+  assert.doesNotMatch(source, /console\.\w+\([^\n]*req\.headers\b(?!\[)/);
+});
+
+test('every address from the caller is checked before it goes into a bee url', () => {
+  for (const [method, path, check] of [
+    ['post', '/feeds/:owner/:topic', 'if (!isFeedAddress(owner, topic)) {'],
+    ['post', '/soc/:owner/:id', 'if (!isFeedAddress(owner, id)) {'],
+    ['post', '/stamps/:amount/:depth', 'if (!isWholeNumber(amount) || !isWholeNumber(depth)) {'],
+    ['patch', '/stamps/topup/:batchId/:amount', 'if (!isBatchId(batchId) || !isWholeNumber(amount)) {'],
+    ['patch', '/stamps/dilute/:batchId/:depth', 'if (!isBatchId(batchId) || !isWholeNumber(depth)) {'],
+  ]) {
+    const start = source.indexOf(`app.${method}('${path}'`);
+    assert.ok(start >= 0, path);
+    const at = source.indexOf(check, start);
+    const used = source.indexOf('fetchWithTimeout(', start);
+    assert.ok(at > start && at < used, `${path}: checked before use`);
+  }
+});
+
+test('a batch id and an amount are what bee takes, and never a path', () => {
+  assert.ok(isBatchId('ab'.repeat(32)) && isWholeNumber('500000000') && isWholeNumber('19'));
+  for (const no of ['../stamps', 'ab'.repeat(31), '0x' + 'ab'.repeat(32), '', undefined]) assert.ok(!isBatchId(no), String(no));
+  for (const no of ['../1', '1/2', '-1', '1.5', '1e9', '', undefined]) assert.ok(!isWholeNumber(no), String(no));
 });

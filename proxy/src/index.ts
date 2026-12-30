@@ -4,11 +4,12 @@ import { gunzipSync } from 'zlib';
 import { promises as fsp, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { WhitelistManager } from './whitelist.js';
+import { NeverShow, REMOVED_TAG } from './never-show.js';
 import { FeedCache, SEEDED_FEED_MANIFESTS, isManifestHash, isSeededFeedManifest, refreshFeedManifest, type CacheOptions, type FeedInfo } from './feed-cache.js';
 import { readFeedUpdate, walkFeedForward, type FeedPoint } from './feed-walk.js';
 import { secretMatches } from './upload-secret.js';
 import { requestOrigin } from './request-origin.js';
-import { isFeedAddress, subpathStaysInside } from './bee-path.js';
+import { isBatchId, isFeedAddress, isWholeNumber, subpathStaysInside } from './bee-path.js';
 import { noStoreOnErrors } from './no-store-errors.js';
 import { copyBeeHeaders, EXPOSED_HEADERS } from './bee-headers.js';
 import { pictureType } from './picture-type.js';
@@ -23,6 +24,28 @@ const beeApiUrl = process.env.BEE_API_URL ?? 'http://localhost:1633';
 const whitelistPath = process.env.WHITELIST_PATH ?? '/data/whitelist.json';
 
 const whitelist = new WhitelistManager(whitelistPath, { allowEmptyStart: process.env.WHITELIST_ALLOW_EMPTY === '1' });
+
+// What WoCo has taken down (never-show.ts). Asked before every list below.
+const neverShow = new NeverShow(process.env.NEVER_SHOW_PATH ?? join(dirname(whitelistPath), 'never-show.json'));
+
+/** Taken down - except our own app's feeds: no mistake in a list may switch the app off. */
+function isRemoved(hash: string): boolean {
+  return neverShow.has(hash) && !isOwnFeedManifest(hash);
+}
+
+/** Answers the request when `hash` has been taken down. The caller stops on true. */
+function refuseRemoved(hash: string, res: Response): boolean {
+  if (!isRemoved(hash)) return false;
+  console.warn(`Refused, taken down: ${hash}`);
+  res.setHeader('X-Chunk-Gate', REMOVED_TAG);
+  res.status(410).json({ error: 'Removed', code: 'REMOVED', message: 'This content has been removed' });
+  return true;
+}
+
+/** The same for what a feed points at now, when the feed itself is not on the list. */
+function refuseRemovedTarget(feedManifest: string, ref: string, res: Response): boolean {
+  return !isOwnFeedManifest(feedManifest) && refuseRemoved(ref, res);
+}
 
 // A KNOWN feed manifest from these owners (seeded in feed-cache.ts, or registered by
 // the /bzz 404 fallback) is served without a whitelist entry. An unknown one is not:
@@ -558,6 +581,11 @@ app.post('/stamps/:amount/:depth', adminLimiter, requireUploadSecret, async (req
   const { amount, depth } = req.params;
 
   try {
+    if (!isWholeNumber(amount) || !isWholeNumber(depth)) {
+      res.status(400).json({ error: 'Bad request', message: 'amount and depth are whole numbers' });
+      return;
+    }
+
     console.log(`Buying postage stamp: amount=${amount}, depth=${depth}`);
 
     const response = await fetchWithTimeout(`${beeApiUrl}/stamps/${amount}/${depth}`, {
@@ -597,6 +625,11 @@ app.patch('/stamps/topup/:batchId/:amount', adminLimiter, requireUploadSecret, a
   const { batchId, amount } = req.params;
 
   try {
+    if (!isBatchId(batchId) || !isWholeNumber(amount)) {
+      res.status(400).json({ error: 'Bad request', message: 'not a batch id and an amount' });
+      return;
+    }
+
     console.log(`Topping up batch ${batchId} with ${amount}`);
 
     const response = await fetchWithTimeout(`${beeApiUrl}/stamps/topup/${batchId}/${amount}`, {
@@ -635,6 +668,11 @@ app.patch('/stamps/dilute/:batchId/:depth', adminLimiter, requireUploadSecret, a
   const { batchId, depth } = req.params;
 
   try {
+    if (!isBatchId(batchId) || !isWholeNumber(depth)) {
+      res.status(400).json({ error: 'Bad request', message: 'not a batch id and a depth' });
+      return;
+    }
+
     console.log(`Diluting batch ${batchId} to depth ${depth}`);
 
     const response = await fetchWithTimeout(`${beeApiUrl}/stamps/dilute/${batchId}/${depth}`, {
@@ -868,6 +906,7 @@ function isHashAllowed(hash: string): boolean {
 app.get('/bytes/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   const hash = req.params.hash;
 
+  if (refuseRemoved(hash, res)) return;
   if (!isHashAllowed(hash)) {
     console.warn(`Blocked access to non-whitelisted hash: ${hash}`);
     res.status(403).json({
@@ -924,7 +963,7 @@ app.post('/bytes-bundle', bundleLimiter, async (req: Request, res: Response) => 
     return;
   }
   const { items, blobs } = await buildBundle(roots, {
-    isListed: (root) => whitelist.isWhitelisted(root),
+    isListed: (root) => whitelist.isWhitelisted(root) && !isRemoved(root),
     readBlob: readBundleBlob,
   });
   res.status(200).type('application/octet-stream').send(encodeBundle(items, blobs));
@@ -945,6 +984,7 @@ app.post('/bytes-bundle', bundleLimiter, async (req: Request, res: Response) => 
 app.get('/chunks/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   const hash = req.params.hash;
 
+  if (refuseRemoved(hash, res)) return;
   if (!isHashAllowed(hash)) {
     // No network before this refusal (see isHashAllowed). This route skipped the old
     // manifest probe before any other did: the SOC version scan asks about novel
@@ -1028,6 +1068,14 @@ app.get('/feeds/:owner/:topic', async (req: Request, res: Response) => {
     console.log(`Proxying feed request to: ${url}`);
 
     const response = await fetchWithTimeout(url);
+
+    // Bee sends the content itself, named only in its etag.
+    const ref = response.headers.get('etag')?.replace(/"/g, '') ?? '';
+    if (isRemoved(ref)) {
+      await response.body?.cancel();
+      refuseRemoved(ref, res);
+      return;
+    }
 
     // Copy headers
     copyBeeHeaders(response.headers, (k, v) => res.setHeader(k, v));
@@ -1131,6 +1179,11 @@ app.post('/feeds/:owner/:topic', requireUploadSecret, uploadLimiter, async (req:
   const { owner, topic } = req.params;
 
   try {
+    if (!isFeedAddress(owner, topic)) {
+      res.status(400).json({ error: 'Bad request', message: 'not a feed address' });
+      return;
+    }
+
     const swarmPostageBatchId = req.headers['swarm-postage-batch-id'] as string;
 
     if (!swarmPostageBatchId) {
@@ -1231,6 +1284,12 @@ app.post('/soc/:owner/:id',
     const { owner, id } = req.params;
 
     try {
+      // Same shape as a feed: a 20-byte owner and 32 bytes. A decoded `../` here would reach any bee route.
+      if (!isFeedAddress(owner, id)) {
+        res.status(400).json({ error: 'Bad request', message: 'not a chunk address' });
+        return;
+      }
+
       const contentType = req.headers['content-type'] ?? 'application/octet-stream';
       const swarmPostageBatchId = req.headers['swarm-postage-batch-id'] as string;
 
@@ -1247,12 +1306,11 @@ app.post('/soc/:owner/:id',
       const queryString = req.url.includes('?') ? req.url.substring(req.url.indexOf('?')) : '';
       const originalUrl = (req as any).originalUrl || req.url;
 
-      // Debug logging
+      // Debug logging. Never the headers: they carry the upload secret.
       console.log(`SOC POST - req.url: ${req.url}`);
       console.log(`SOC POST - req.originalUrl: ${originalUrl}`);
       console.log(`SOC POST - Content-Type: ${contentType}`);
       console.log(`SOC POST - Query string: ${queryString}`);
-      console.log(`SOC POST - All headers:`, JSON.stringify(req.headers, null, 2));
       console.log(`SOC POST - Body type: ${typeof req.body}, isBuffer: ${Buffer.isBuffer(req.body)}`);
       console.log(`SOC POST - Body length: ${Buffer.isBuffer(req.body) ? req.body.length : 'N/A'}`);
       if (Buffer.isBuffer(req.body) && req.body.length < 200) {
@@ -1361,6 +1419,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   console.log("DEBUG: hash =", hash);
   console.log("DEBUG: subpath =", subpath);
 
+  if (refuseRemoved(hash, res)) return;
   if (!isHashAllowed(hash)) {
     console.warn(`Blocked access to non-whitelisted hash: ${hash}`);
     res.status(403).json({
@@ -1394,6 +1453,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
     // Fast path: check if we have a cached feed content reference for this hash
     const cachedContentRef = feedCache.get(hash);
     if (cachedContentRef) {
+      if (refuseRemovedTarget(hash, cachedContentRef, res)) return;
       const proxyUrl = subpath
         ? `${beeApiUrl}/bzz/${cachedContentRef}/${subpath}`
         : `${beeApiUrl}/bzz/${cachedContentRef}/`;
@@ -1428,6 +1488,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
       if (point) {
         if (!mark) feedCache.set(hash, point.ref, {}, point.index);
         const contentRef = feedCache.latest(hash)!.ref;
+        if (refuseRemovedTarget(hash, contentRef, res)) return;
         // One of our own feeds (checked above): what it points at is ours, a page.
         await listOwnContent(hash, contentRef);
         const proxyUrl = subpath
@@ -1480,6 +1541,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
             // only runs when bee could not walk the manifest, i.e. bee is unhealthy.
             if (!mark) feedCache.set(hash, point.ref, { viaFallback: true }, point.index);
             const contentRef = feedCache.latest(hash)!.ref;
+            if (refuseRemovedTarget(hash, contentRef, res)) return;
 
             // List the content as a page so subpath requests work (one of our own feeds).
             await listOwnContent(hash, contentRef);
@@ -1672,6 +1734,40 @@ app.delete('/admin/whitelist', adminLimiter, requireUploadSecret, async (_req: R
 });
 
 /**
+ * The addresses this gateway never serves (never-show.ts).
+ */
+app.get('/admin/never-show', adminLimiter, requireUploadSecret, (_req: Request, res: Response) => {
+  res.json({ hashes: neverShow.getAll(), ...neverShow.stats() });
+});
+
+app.post('/admin/never-show', adminLimiter, requireUploadSecret, async (req: Request, res: Response) => {
+  const { hashes } = (req.body ?? {}) as { hashes?: unknown };
+  if (!Array.isArray(hashes) || !hashes.every((h) => typeof h === 'string' && isManifestHash(h))) {
+    res.status(400).json({ error: 'Bad request', message: '"hashes" is a list of 64-hex addresses' });
+    return;
+  }
+  try {
+    await neverShow.add(hashes as string[]);
+    res.json({ success: true, count: neverShow.stats().count });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error', message: (error as Error).message });
+  }
+});
+
+app.delete('/admin/never-show/:hash', adminLimiter, requireUploadSecret, async (req: Request<{ hash: string }>, res: Response) => {
+  if (!isManifestHash(req.params.hash)) {
+    res.status(400).json({ error: 'Bad request', message: 'hash must be 64 hex characters' });
+    return;
+  }
+  try {
+    await neverShow.remove(req.params.hash);
+    res.json({ success: true, count: neverShow.stats().count });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error', message: (error as Error).message });
+  }
+});
+
+/**
  * Drop a feed manifest's cached content ref and re-resolve it now.
  * Call after publishing a new version of a feed, so the proxy stops serving the
  * previous one without a restart (a seeded manifest is otherwise cached for 24h).
@@ -1726,6 +1822,7 @@ app.post('/admin/feeds/:hash/refresh', adminLimiter, requireUploadSecret, async 
 async function start(): Promise<void> {
   try {
     await whitelist.initialize();
+    await neverShow.initialize();
     try {
       await pages.initialize();
     } catch (err) {
@@ -1767,6 +1864,7 @@ async function start(): Promise<void> {
       // stop that file alone is complete, which is all an older build reads on a rollback.
       const fold = (): Promise<void> => Promise.all([
         whitelist.flush().catch((err) => console.error('Could not fold the whitelist log on shutdown:', err)),
+        neverShow.flush().catch((err) => console.error('Could not fold the never-show log on shutdown:', err)),
         // Never over an unreadable list: it is kept as it was for repair.
         pagesError === null ? pages.flush().catch((err) => console.error('Could not fold the pages log on shutdown:', err)) : undefined,
       ]).then(() => undefined);
