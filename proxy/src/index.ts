@@ -9,7 +9,7 @@ import { FeedCache, SEEDED_FEED_MANIFESTS, isManifestHash, isSeededFeedManifest,
 import { readFeedUpdate, walkFeedForward, type FeedPoint } from './feed-walk.js';
 import { secretMatches } from './upload-secret.js';
 import { requestOrigin } from './request-origin.js';
-import { isFeedAddress, subpathStaysInside } from './bee-path.js';
+import { isBatchId, isFeedAddress, isWholeNumber, subpathStaysInside } from './bee-path.js';
 import { noStoreOnErrors } from './no-store-errors.js';
 import { copyBeeHeaders, EXPOSED_HEADERS } from './bee-headers.js';
 import { BUNDLE_MAX_ROOTS, beeBlobReader, buildBundle, encodeBundle, parseBundleRequest } from './bundle.js';
@@ -576,6 +576,11 @@ app.post('/stamps/:amount/:depth', adminLimiter, requireUploadSecret, async (req
   const { amount, depth } = req.params;
 
   try {
+    if (!isWholeNumber(amount) || !isWholeNumber(depth)) {
+      res.status(400).json({ error: 'Bad request', message: 'amount and depth are whole numbers' });
+      return;
+    }
+
     console.log(`Buying postage stamp: amount=${amount}, depth=${depth}`);
 
     const response = await fetchWithTimeout(`${beeApiUrl}/stamps/${amount}/${depth}`, {
@@ -615,6 +620,11 @@ app.patch('/stamps/topup/:batchId/:amount', adminLimiter, requireUploadSecret, a
   const { batchId, amount } = req.params;
 
   try {
+    if (!isBatchId(batchId) || !isWholeNumber(amount)) {
+      res.status(400).json({ error: 'Bad request', message: 'not a batch id and an amount' });
+      return;
+    }
+
     console.log(`Topping up batch ${batchId} with ${amount}`);
 
     const response = await fetchWithTimeout(`${beeApiUrl}/stamps/topup/${batchId}/${amount}`, {
@@ -653,6 +663,11 @@ app.patch('/stamps/dilute/:batchId/:depth', adminLimiter, requireUploadSecret, a
   const { batchId, depth } = req.params;
 
   try {
+    if (!isBatchId(batchId) || !isWholeNumber(depth)) {
+      res.status(400).json({ error: 'Bad request', message: 'not a batch id and a depth' });
+      return;
+    }
+
     console.log(`Diluting batch ${batchId} to depth ${depth}`);
 
     const response = await fetchWithTimeout(`${beeApiUrl}/stamps/dilute/${batchId}/${depth}`, {
@@ -1156,6 +1171,11 @@ app.post('/feeds/:owner/:topic', requireUploadSecret, uploadLimiter, async (req:
   const { owner, topic } = req.params;
 
   try {
+    if (!isFeedAddress(owner, topic)) {
+      res.status(400).json({ error: 'Bad request', message: 'not a feed address' });
+      return;
+    }
+
     const swarmPostageBatchId = req.headers['swarm-postage-batch-id'] as string;
 
     if (!swarmPostageBatchId) {
@@ -1256,6 +1276,12 @@ app.post('/soc/:owner/:id',
     const { owner, id } = req.params;
 
     try {
+      // Same shape as a feed: a 20-byte owner and 32 bytes. A decoded `../` here would reach any bee route.
+      if (!isFeedAddress(owner, id)) {
+        res.status(400).json({ error: 'Bad request', message: 'not a chunk address' });
+        return;
+      }
+
       const contentType = req.headers['content-type'] ?? 'application/octet-stream';
       const swarmPostageBatchId = req.headers['swarm-postage-batch-id'] as string;
 
@@ -1272,12 +1298,11 @@ app.post('/soc/:owner/:id',
       const queryString = req.url.includes('?') ? req.url.substring(req.url.indexOf('?')) : '';
       const originalUrl = (req as any).originalUrl || req.url;
 
-      // Debug logging
+      // Debug logging. Never the headers: they carry the upload secret.
       console.log(`SOC POST - req.url: ${req.url}`);
       console.log(`SOC POST - req.originalUrl: ${originalUrl}`);
       console.log(`SOC POST - Content-Type: ${contentType}`);
       console.log(`SOC POST - Query string: ${queryString}`);
-      console.log(`SOC POST - All headers:`, JSON.stringify(req.headers, null, 2));
       console.log(`SOC POST - Body type: ${typeof req.body}, isBuffer: ${Buffer.isBuffer(req.body)}`);
       console.log(`SOC POST - Body length: ${Buffer.isBuffer(req.body) ? req.body.length : 'N/A'}`);
       if (Buffer.isBuffer(req.body) && req.body.length < 200) {

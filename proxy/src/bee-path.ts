@@ -63,3 +63,12 @@ const FEED_TOPIC = /^[0-9a-fA-F]{64}$/;
 export function isFeedAddress(owner: unknown, topic: unknown): boolean {
   return typeof owner === 'string' && typeof topic === 'string' && FEED_OWNER.test(owner) && FEED_TOPIC.test(topic);
 }
+
+export function isBatchId(id: unknown): boolean {
+  return typeof id === 'string' && FEED_TOPIC.test(id);
+}
+
+/** Digits only: what bee takes for an amount or a depth, and nothing that could be a path. */
+export function isWholeNumber(n: unknown): boolean {
+  return typeof n === 'string' && /^[0-9]{1,30}$/.test(n);
+}

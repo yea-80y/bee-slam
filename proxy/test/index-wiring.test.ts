@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { isBatchId, isWholeNumber } from '../src/bee-path.js';
 
 const source = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
@@ -433,4 +434,30 @@ test('a removal while the pages list is unreadable still succeeds, with a warnin
   const fn = source.slice(source.indexOf('function pagesUnreadableWarning('), source.indexOf('\n}', source.indexOf('function pagesUnreadableWarning(')));
   assert.match(fn, /if \(pagesError === null\) return null;/);
   assert.match(fn, /console\.error\(/);
+});
+
+test('no log line prints the headers a caller sent: they carry the upload secret', () => {
+  assert.doesNotMatch(source, /console\.\w+\([^\n]*req\.headers\b(?!\[)/);
+});
+
+test('every address from the caller is checked before it goes into a bee url', () => {
+  for (const [method, path, check] of [
+    ['post', '/feeds/:owner/:topic', 'if (!isFeedAddress(owner, topic)) {'],
+    ['post', '/soc/:owner/:id', 'if (!isFeedAddress(owner, id)) {'],
+    ['post', '/stamps/:amount/:depth', 'if (!isWholeNumber(amount) || !isWholeNumber(depth)) {'],
+    ['patch', '/stamps/topup/:batchId/:amount', 'if (!isBatchId(batchId) || !isWholeNumber(amount)) {'],
+    ['patch', '/stamps/dilute/:batchId/:depth', 'if (!isBatchId(batchId) || !isWholeNumber(depth)) {'],
+  ]) {
+    const start = source.indexOf(`app.${method}('${path}'`);
+    assert.ok(start >= 0, path);
+    const at = source.indexOf(check, start);
+    const used = source.indexOf('fetchWithTimeout(', start);
+    assert.ok(at > start && at < used, `${path}: checked before use`);
+  }
+});
+
+test('a batch id and an amount are what bee takes, and never a path', () => {
+  assert.ok(isBatchId('ab'.repeat(32)) && isWholeNumber('500000000') && isWholeNumber('19'));
+  for (const no of ['../stamps', 'ab'.repeat(31), '0x' + 'ab'.repeat(32), '', undefined]) assert.ok(!isBatchId(no), String(no));
+  for (const no of ['../1', '1/2', '-1', '1.5', '1e9', '', undefined]) assert.ok(!isWholeNumber(no), String(no));
 });
