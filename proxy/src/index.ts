@@ -41,6 +41,11 @@ function refuseRemoved(hash: string, res: Response): boolean {
   return true;
 }
 
+/** The same for what a feed points at now, when the feed itself is not on the list. */
+function refuseRemovedTarget(feedManifest: string, ref: string, res: Response): boolean {
+  return !isOwnFeedManifest(feedManifest) && refuseRemoved(ref, res);
+}
+
 // A KNOWN feed manifest from these owners (seeded in feed-cache.ts, or registered by
 // the /bzz 404 fallback) is served without a whitelist entry. An unknown one is not:
 // isHashAllowed never asks bee about a hash, so a new feed goes into the seed list.
@@ -1041,6 +1046,14 @@ app.get('/feeds/:owner/:topic', async (req: Request, res: Response) => {
 
     const response = await fetchWithTimeout(url);
 
+    // Bee sends the content itself, named only in its etag.
+    const ref = response.headers.get('etag')?.replace(/"/g, '') ?? '';
+    if (isRemoved(ref)) {
+      await response.body?.cancel();
+      refuseRemoved(ref, res);
+      return;
+    }
+
     // Copy headers
     copyBeeHeaders(response.headers, (k, v) => res.setHeader(k, v));
 
@@ -1407,6 +1420,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
     // Fast path: check if we have a cached feed content reference for this hash
     const cachedContentRef = feedCache.get(hash);
     if (cachedContentRef) {
+      if (refuseRemovedTarget(hash, cachedContentRef, res)) return;
       const proxyUrl = subpath
         ? `${beeApiUrl}/bzz/${cachedContentRef}/${subpath}`
         : `${beeApiUrl}/bzz/${cachedContentRef}/`;
@@ -1441,6 +1455,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
       if (point) {
         if (!mark) feedCache.set(hash, point.ref, {}, point.index);
         const contentRef = feedCache.latest(hash)!.ref;
+        if (refuseRemovedTarget(hash, contentRef, res)) return;
         // One of our own feeds (checked above): what it points at is ours, a page.
         await listOwnContent(hash, contentRef);
         const proxyUrl = subpath
@@ -1493,6 +1508,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
             // only runs when bee could not walk the manifest, i.e. bee is unhealthy.
             if (!mark) feedCache.set(hash, point.ref, { viaFallback: true }, point.index);
             const contentRef = feedCache.latest(hash)!.ref;
+            if (refuseRemovedTarget(hash, contentRef, res)) return;
 
             // List the content as a page so subpath requests work (one of our own feeds).
             await listOwnContent(hash, contentRef);

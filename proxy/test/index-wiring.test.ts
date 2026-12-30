@@ -210,6 +210,21 @@ test('the bundle route: its own limiter, never cached, gated on the whitelist an
   assert.match(source, /console\.log\('  - Bundles: 300 req\/1min per IP'\);/, 'the startup line says what runs');
 });
 
+test('/bzz: what a feed points at is asked about before bee is asked for it, on all three ways there', () => {
+  const start = source.indexOf("app.use('/bzz/:hash'");
+  const body = source.slice(start, source.indexOf("app.get('/admin/whitelist'", start));
+  const fetched = [...body.matchAll(/\/bzz\/\$\{(cachedContentRef|contentRef)\}\/\$\{subpath\}/g)];
+  assert.equal(fetched.length, 3);
+  let from = 0;
+  for (const f of fetched) {
+    const asked = body.slice(from, f.index).lastIndexOf(`if (refuseRemovedTarget(hash, ${f[1]}, res)) return;`);
+    assert.ok(asked >= 0, `${f[1]} at ${f.index} is served without asking`);
+    from = f.index;
+  }
+  assert.doesNotMatch(body, /listOwnContent\(hash, contentRef\);\s*if \(refuseRemovedTarget/, 'nor listed first');
+  assert.match(source, /return !isOwnFeedManifest\(feedManifest\) && refuseRemoved\(ref, res\);/, 'our own app is out of its reach');
+});
+
 test('a browser caches the CORS preflight instead of asking before every bundle', () => {
   assert.match(source, /res\.setHeader\('Access-Control-Max-Age', '600'\);\s*if \(_req\.method === 'OPTIONS'\)/);
 });

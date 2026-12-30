@@ -21,6 +21,10 @@ const PIC = 'a1'.repeat(32);
 const OTHER = 'b2'.repeat(32);
 const PAGE = 'c3'.repeat(32);
 const APP = Object.keys(SEEDED_FEED_MANIFESTS)[0];
+const OWNER = SEEDED_FEED_MANIFESTS[APP].owner.toLowerCase();
+/** An organiser's website: its feed, and what that points at. */
+const TOPIC = 'e5'.repeat(32);
+const LATEST = 'f6'.repeat(32);
 
 describe('the list', () => {
   const at = () => join(mkdtempSync(join(tmpdir(), 'never-show-')), 'never-show.json');
@@ -92,6 +96,11 @@ describe('the gateway', () => {
         res.end(JSON.stringify({ reference: PIC }));
         return;
       }
+      if (req.url === `/feeds/${OWNER}/${TOPIC}`) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', etag: `"${LATEST}"`, 'swarm-feed-index': '0000000000000000' });
+        res.end('the page itself');
+        return;
+      }
       if (req.url?.startsWith('/feeds/')) {
         res.writeHead(404, { 'content-type': 'application/json' });
         res.end('{"code":404,"message":"no update found"}');
@@ -161,6 +170,18 @@ describe('the gateway', () => {
     assert.deepEqual(await read(`/bytes/${PIC}`), refused);
     const list = (await (await admin('GET', '/admin/never-show')).json()) as { hashes: string[]; count: number; setAside: null };
     assert.deepEqual([list.hashes.sort(), list.count, list.setAside], [[PIC, PAGE].sort(), 2, null]);
+  });
+
+  // The page route's own three ways to a feed's content are pinned in index-wiring.test.ts: the
+  // proxy checks the feed owner's signature, so a stand-in bee cannot answer for one.
+  test('what a feed points at is refused through the raw feed too', async () => {
+    const feed = `/feeds/${OWNER}/${TOPIC}`;
+    assert.equal((await read(feed)).body, 'the page itself');
+    assert.equal((await admin('POST', '/admin/never-show', { hashes: [LATEST] })).status, 200);
+    const r = await read(feed);
+    assert.deepEqual([r.status, r.tag, r.cache, r.body], [410, 'removed', 'no-store', refused.body]);
+    assert.equal((await admin('DELETE', `/admin/never-show/${LATEST}`)).status, 200);
+    assert.equal((await read(feed)).body, 'the page itself');
   });
 
   test('our own app cannot be switched off by it', async () => {
