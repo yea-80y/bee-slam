@@ -4,6 +4,7 @@ import { gunzipSync } from 'zlib';
 import { promises as fsp, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { WhitelistManager } from './whitelist.js';
+import { NeverShow, REMOVED_TAG } from './never-show.js';
 import { FeedCache, SEEDED_FEED_MANIFESTS, isManifestHash, isSeededFeedManifest, refreshFeedManifest, type CacheOptions, type FeedInfo } from './feed-cache.js';
 import { readFeedUpdate, walkFeedForward, type FeedPoint } from './feed-walk.js';
 import { secretMatches } from './upload-secret.js';
@@ -22,6 +23,23 @@ const beeApiUrl = process.env.BEE_API_URL ?? 'http://localhost:1633';
 const whitelistPath = process.env.WHITELIST_PATH ?? '/data/whitelist.json';
 
 const whitelist = new WhitelistManager(whitelistPath, { allowEmptyStart: process.env.WHITELIST_ALLOW_EMPTY === '1' });
+
+// What WoCo has taken down (never-show.ts). Asked before every list below.
+const neverShow = new NeverShow(process.env.NEVER_SHOW_PATH ?? join(dirname(whitelistPath), 'never-show.json'));
+
+/** Taken down - except our own app's feeds: no mistake in a list may switch the app off. */
+function isRemoved(hash: string): boolean {
+  return neverShow.has(hash) && !isOwnFeedManifest(hash);
+}
+
+/** Answers the request when `hash` has been taken down. The caller stops on true. */
+function refuseRemoved(hash: string, res: Response): boolean {
+  if (!isRemoved(hash)) return false;
+  console.warn(`Refused, taken down: ${hash}`);
+  res.setHeader('X-Chunk-Gate', REMOVED_TAG);
+  res.status(410).json({ error: 'Removed', code: 'REMOVED', message: 'This content has been removed' });
+  return true;
+}
 
 // A KNOWN feed manifest from these owners (seeded in feed-cache.ts, or registered by
 // the /bzz 404 fallback) is served without a whitelist entry. An unknown one is not:
@@ -863,6 +881,7 @@ function isHashAllowed(hash: string): boolean {
 app.get('/bytes/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   const hash = req.params.hash;
 
+  if (refuseRemoved(hash, res)) return;
   if (!isHashAllowed(hash)) {
     console.warn(`Blocked access to non-whitelisted hash: ${hash}`);
     res.status(403).json({
@@ -916,7 +935,7 @@ app.post('/bytes-bundle', bundleLimiter, async (req: Request, res: Response) => 
     return;
   }
   const { items, blobs } = await buildBundle(roots, {
-    isListed: (root) => whitelist.isWhitelisted(root),
+    isListed: (root) => whitelist.isWhitelisted(root) && !isRemoved(root),
     readBlob: readBundleBlob,
   });
   res.status(200).type('application/octet-stream').send(encodeBundle(items, blobs));
@@ -937,6 +956,7 @@ app.post('/bytes-bundle', bundleLimiter, async (req: Request, res: Response) => 
 app.get('/chunks/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   const hash = req.params.hash;
 
+  if (refuseRemoved(hash, res)) return;
   if (!isHashAllowed(hash)) {
     // No network before this refusal (see isHashAllowed). This route skipped the old
     // manifest probe before any other did: the SOC version scan asks about novel
@@ -1353,6 +1373,7 @@ app.use('/bzz/:hash', async (req: Request<{ hash: string }>, res: Response) => {
   console.log("DEBUG: hash =", hash);
   console.log("DEBUG: subpath =", subpath);
 
+  if (refuseRemoved(hash, res)) return;
   if (!isHashAllowed(hash)) {
     console.warn(`Blocked access to non-whitelisted hash: ${hash}`);
     res.status(403).json({
@@ -1664,6 +1685,40 @@ app.delete('/admin/whitelist', adminLimiter, requireUploadSecret, async (_req: R
 });
 
 /**
+ * The addresses this gateway never serves (never-show.ts).
+ */
+app.get('/admin/never-show', adminLimiter, requireUploadSecret, (_req: Request, res: Response) => {
+  res.json({ hashes: neverShow.getAll(), ...neverShow.stats() });
+});
+
+app.post('/admin/never-show', adminLimiter, requireUploadSecret, async (req: Request, res: Response) => {
+  const { hashes } = (req.body ?? {}) as { hashes?: unknown };
+  if (!Array.isArray(hashes) || !hashes.every((h) => typeof h === 'string' && isManifestHash(h))) {
+    res.status(400).json({ error: 'Bad request', message: '"hashes" is a list of 64-hex addresses' });
+    return;
+  }
+  try {
+    await neverShow.add(hashes as string[]);
+    res.json({ success: true, count: neverShow.stats().count });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error', message: (error as Error).message });
+  }
+});
+
+app.delete('/admin/never-show/:hash', adminLimiter, requireUploadSecret, async (req: Request<{ hash: string }>, res: Response) => {
+  if (!isManifestHash(req.params.hash)) {
+    res.status(400).json({ error: 'Bad request', message: 'hash must be 64 hex characters' });
+    return;
+  }
+  try {
+    await neverShow.remove(req.params.hash);
+    res.json({ success: true, count: neverShow.stats().count });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error', message: (error as Error).message });
+  }
+});
+
+/**
  * Drop a feed manifest's cached content ref and re-resolve it now.
  * Call after publishing a new version of a feed, so the proxy stops serving the
  * previous one without a restart (a seeded manifest is otherwise cached for 24h).
@@ -1718,6 +1773,7 @@ app.post('/admin/feeds/:hash/refresh', adminLimiter, requireUploadSecret, async 
 async function start(): Promise<void> {
   try {
     await whitelist.initialize();
+    await neverShow.initialize();
     try {
       await pages.initialize();
     } catch (err) {
@@ -1759,6 +1815,7 @@ async function start(): Promise<void> {
       // stop that file alone is complete, which is all an older build reads on a rollback.
       const fold = (): Promise<void> => Promise.all([
         whitelist.flush().catch((err) => console.error('Could not fold the whitelist log on shutdown:', err)),
+        neverShow.flush().catch((err) => console.error('Could not fold the never-show log on shutdown:', err)),
         // Never over an unreadable list: it is kept as it was for repair.
         pagesError === null ? pages.flush().catch((err) => console.error('Could not fold the pages log on shutdown:', err)) : undefined,
       ]).then(() => undefined);

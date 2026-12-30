@@ -157,6 +157,19 @@ on a fresh install only), or no `UPLOAD_SECRET`. Under `off` and `log` a pages l
 load is left untouched: nothing is a page, `GET /admin/pages` answers 503, and a `"kind": "page"`
 listing is listed for reading only and answered 503.
 
+### Never show (`never-show.ts`)
+Addresses taken down. They win over the whitelist and the pages list, on every read: 410 with
+`X-Chunk-Gate: removed`, never the `not-whitelisted` tag (a reader takes that as "nothing was ever
+stored here"). Listing one again, uploading it again or clearing the whitelist does not bring it
+back. The seeded feeds of our own owner are out of its reach. The WoCo server holds the reasons and
+sends the list again every few minutes, so an unreadable copy is set aside and refilled instead of
+stopping the gateway (`setAside` in `GET /admin/never-show`).
+```bash
+curl http://localhost:3000/admin/never-show
+curl -X POST http://localhost:3000/admin/never-show -H "Content-Type: application/json" -d '{"hashes":["hash1..."]}'
+curl -X DELETE http://localhost:3000/admin/never-show/<hash>
+```
+
 ### Content Access (Public API)
 ```bash
 # Access whitelisted content
@@ -201,6 +214,7 @@ Route structure:
 - `POST /admin/whitelist` - Add hash(es); `"kind": "page"` makes them pages, none means data
 - `DELETE /admin/whitelist/:hash` - Remove specific hash, from both lists
 - `DELETE /admin/whitelist` - Clear all, both lists
+- `GET /admin/never-show`, `POST /admin/never-show`, `DELETE /admin/never-show/:hash` - What this gateway refuses whatever lists it
 - `POST /admin/feeds/:hash/refresh` - Drop a feed manifest's cached content ref and re-resolve it (TTL rules in `feed-cache.ts`)
 - `USE /bzz/:hash` - Proxies to Bee node if whitelisted AND a page (handles subpaths)
 

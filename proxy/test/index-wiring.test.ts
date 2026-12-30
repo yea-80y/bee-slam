@@ -36,6 +36,8 @@ test('every admin route counts the attempt BEFORE it checks the secret', () => {
     ['patch', '/stamps/dilute/:batchId/:depth'],
     ['post', '/admin/whitelist'],
     ['delete', '/admin/whitelist/:hash'],
+    ['post', '/admin/never-show'],
+    ['delete', '/admin/never-show/:hash'],
     ['post', '/admin/feeds/:hash/refresh'],
   ] as const;
   for (const [method, path] of admin) {
@@ -45,6 +47,7 @@ test('every admin route counts the attempt BEFORE it checks the secret', () => {
   assert.match(source, /app\.get\('\/admin\/whitelist', adminLimiter, requireUploadSecret,/);
   assert.match(source, /app\.get\('\/admin\/pages', adminLimiter, requireUploadSecret,/);
   assert.match(source, /app\.delete\('\/admin\/whitelist', adminLimiter, requireUploadSecret,/);
+  assert.match(source, /app\.get\('\/admin\/never-show', adminLimiter, requireUploadSecret,/);
   assert.doesNotMatch(source, /requireUploadSecret, adminLimiter/, 'no admin route may check the secret first');
 });
 
@@ -173,7 +176,7 @@ test('shutdown folds the whitelist log into the snapshot before closing the serv
   const start = source.indexOf('const shutdown = (): void => {');
   assert.ok(start >= 0, 'shutdown handler not found');
   const body = source.slice(start, source.indexOf('\n      };', start));
-  assert.match(source, /const fold = \(\): Promise<void> => Promise\.all\(\[\s*whitelist\.flush\(\)[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*pagesError === null \? pages\.flush\(\)/);
+  assert.match(source, /const fold = \(\): Promise<void> => Promise\.all\(\[\s*whitelist\.flush\(\)[^\n]*\n\s*neverShow\.flush\(\)[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*pagesError === null \? pages\.flush\(\)/);
   const close = body.indexOf('server.close(');
   const first = body.indexOf('fold()');
   assert.ok(first >= 0 && first < close, 'server.close runs before the first fold');
@@ -189,7 +192,7 @@ test('an empty start needs WHITELIST_ALLOW_EMPTY=1, never a default', () => {
   assert.match(source, /new WhitelistManager\(whitelistPath, \{ allowEmptyStart: process\.env\.WHITELIST_ALLOW_EMPTY === '1' \}\)/);
 });
 
-test('the bundle route: its own limiter, never cached, gated on the whitelist alone', () => {
+test('the bundle route: its own limiter, never cached, gated on the whitelist and the never-show list alone', () => {
   assert.equal(guardsOf('post', '/bytes-bundle'), 'bundleLimiter,');
   const body = routeBody('post', '/bytes-bundle');
   assert.ok(body.indexOf("res.setHeader('Cache-Control', 'no-store');") >= 0, 'no-store');
@@ -197,7 +200,7 @@ test('the bundle route: its own limiter, never cached, gated on the whitelist al
     body.indexOf("res.setHeader('Cache-Control', 'no-store');") < body.indexOf('parseBundleRequest('),
     'set first, so the 400 is not cacheable either',
   );
-  assert.match(body, /isListed: \(root\) => whitelist\.isWhitelisted\(root\),/, 'the list, never feed-manifest detection');
+  assert.match(body, /isListed: \(root\) => whitelist\.isWhitelisted\(root\) && !isRemoved\(root\),/, 'the lists, never feed-manifest detection');
   assert.doesNotMatch(body, /isHashAllowed|detectFeedManifest/);
   const limiter = source.slice(source.indexOf('const bundleLimiter = rateLimit({'), source.indexOf('});', source.indexOf('const bundleLimiter = rateLimit({')));
   assert.match(limiter, /standardHeaders: true,/);
