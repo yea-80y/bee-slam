@@ -19,6 +19,8 @@ const DATA = 'b'.repeat(64);
 // Stored data whose bytes name our feed owner: the 404 fallback detects it as a feed manifest.
 const BLOB = 'c'.repeat(64);
 const OWNER = 'f8af4904c6e4f08ce5f7deab7f01221280b23a80';
+const WEBP = 'e'.repeat(64);
+const PAGE_AS_BYTES = 'f'.repeat(64);
 
 let bee: Server;
 let beePort = 0;
@@ -35,6 +37,12 @@ before(async () => {
     } else if (url === `/bytes/${BLOB}`) {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
       res.end(`{"swarm-feed-owner":"${OWNER}","swarm-feed-topic":"${'d'.repeat(64)}"}`);
+    } else if (url === `/bytes/${WEBP}`) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8 '), Buffer.alloc(200_000, 7)]));
+    } else if (url === `/bytes/${PAGE_AS_BYTES}`) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end('<html><script>1</script></html>');
     } else if (url.startsWith('/bytes/')) {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
       res.end('data');
@@ -179,4 +187,22 @@ test('off with an unreadable pages list: the gateway serves, says so, and never 
     assert.ok((await body(await admin(p, '/admin/whitelist'))).hashes.includes(DATA), 'still listed for reading');
   } finally { await stop(p); }
   assert.equal(readFileSync(join(p.dir, 'pages.json'), 'utf8'), '{not json', 'left exactly as it was');
+});
+
+test('a stored picture says it is one, whole; a stored page never does', { timeout: 60000 }, async () => {
+  const p = await start({ UPLOAD_SECRET: SECRET }, { whitelist: JSON.stringify([WEBP, PAGE_AS_BYTES, DATA]) });
+  try {
+    await ready(p);
+    let r = await fetch(`${p.base}/bytes/${WEBP}`);
+    assert.equal(r.headers.get('content-type'), 'image/webp');
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal((await r.arrayBuffer()).byteLength, 200_016);
+    r = await fetch(`${p.base}/bytes/${WEBP}`, { method: 'HEAD' });
+    assert.equal(r.status, 200);
+    for (const other of [PAGE_AS_BYTES, DATA]) {
+      r = await fetch(`${p.base}/bytes/${other}`);
+      assert.equal(r.headers.get('content-type'), 'application/octet-stream');
+      await r.arrayBuffer();
+    }
+  } finally { await stop(p); }
 });

@@ -12,6 +12,7 @@ import { requestOrigin } from './request-origin.js';
 import { isBatchId, isFeedAddress, isWholeNumber, subpathStaysInside } from './bee-path.js';
 import { noStoreOnErrors } from './no-store-errors.js';
 import { copyBeeHeaders, EXPOSED_HEADERS } from './bee-headers.js';
+import { pictureType } from './picture-type.js';
 import { BUNDLE_MAX_ROOTS, beeBlobReader, buildBundle, encodeBundle, parseBundleRequest } from './bundle.js';
 import { PageGate, clearBoth, guardedPages, listAs, pageGateStartProblem, parseListKind, parsePageGateMode, unlist } from './page-gate.js';
 
@@ -348,7 +349,9 @@ async function fetchWithTimeout(
 async function streamWithTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   res: Response,
-  timeout: number = BEE_REQUEST_TIMEOUT
+  timeout: number = BEE_REQUEST_TIMEOUT,
+  /** Sees the first bytes before anything is sent: the last moment to set a header. */
+  onFirst?: (first: Uint8Array) => void
 ): Promise<void> {
   while (true) {
     // Race between read() and timeout
@@ -367,6 +370,8 @@ async function streamWithTimeout(
         return;
       }
 
+      onFirst?.(result.value);
+      onFirst = undefined;
       res.write(Buffer.from(result.value));
     } catch (error) {
       reader.cancel();
@@ -924,7 +929,10 @@ app.get('/bytes/:hash', async (req: Request<{ hash: string }>, res: Response) =>
 
     if (response.body) {
       const reader = response.body.getReader();
-      await streamWithTimeout(reader, res);
+      await streamWithTimeout(reader, res, undefined, (first) => {
+        const type = response.status === 200 ? pictureType(first) : null;
+        if (type) res.setHeader('Content-Type', type);
+      });
     } else {
       res.end();
     }
